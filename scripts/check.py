@@ -15,6 +15,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 
 from report import render_report
 
@@ -82,7 +83,7 @@ class Client:
         self.base, self.host, self.key = base, uri.hostname, key
         self.opener = urllib.request.build_opener(NoRedirect())
 
-    def request(self, method, route, payload=None, timeout=12):
+    def request(self, method, route, payload=None, timeout=12, query=None):
         if not re.fullmatch(r'/[A-Za-z0-9._~/%-]*', route) or route.startswith('//') or any(
                 segment in ('.', '..') for segment in urllib.parse.unquote(route).split('/')):
             raise Problem('接口路径无效；必须为当前 Base URL 下的相对路径')
@@ -90,13 +91,16 @@ class Client:
         body = None if payload is None else json.dumps(payload, ensure_ascii=False).encode('utf-8')
         if body is not None:
             headers['Content-Type'] = 'application/json'
-        req = urllib.request.Request(self.base+route, data=body, headers=headers, method=method)
+        suffix = '?' + urllib.parse.urlencode(query) if query else ''
+        req = urllib.request.Request(self.base+route+suffix, data=body, headers=headers, method=method)
         try:
             with self.opener.open(req, timeout=timeout) as response:
                 status, raw = response.status, response.read(1_048_577)
         except urllib.error.HTTPError as exc:
             # Provider error bodies may reflect secrets, prompts and signed URLs.
-            return exc.code, None
+            code = exc.code
+            exc.close()
+            return code, None
         except (OSError, ValueError, http.client.HTTPException):
             raise Problem('请求超时或连接失败；未自动重试') from None
         if len(raw) > 1_048_576:
@@ -332,6 +336,80 @@ def config(path):
         raise Problem('配置文件无效；请检查示例、字段类型与凭证存放方式') from err
 
 
+def normalized_base(base):
+    base = base.rstrip('/')
+    if base == 'https://ark.cn-beijing.volces.com':
+        return base + '/api/v3'
+    return base
+
+
+def guided_config(args):
+    base = normalized_base(args.base_url)
+    if args.config:
+        existing = config(args.config)
+        if normalized_base(existing['base_url']) != base:
+            raise Problem('配置的 Base URL 与本次地址不同；未发送 Key')
+        return {**existing, 'base_url':base}
+    local = Path('config.local.json')
+    if local.is_file():
+        existing = config(local)
+        if normalized_base(existing['base_url']) == base:
+            return {**existing, 'base_url':base}
+    return {'base_url':base,'unit':'CNY','units_per_cny':1}
+
+
+def probe_connection(client, cfg):
+    route = cfg.get('create_path','/contents/generations/tasks')
+    code, obj = client.request('GET',route,query={'page_size':1})
+    if code in (401,403):
+        raise Problem(f'只读请求 HTTP {code}：检查 Key 或接口权限；未创建任务')
+    if 300 <= code < 400 or code >= 500 or code == 429:
+        raise Problem(f'只读请求 HTTP {code}：接口暂不可确认；未创建任务')
+    if isinstance(obj, dict) and isinstance(obj.get('items'), list):
+        return code,'只读任务列表返回了预期结构；未创建任务'
+    return code,f'只读请求 HTTP {code}，未确认标准列表行为；不据此判断生成接口可用性'
+
+
+def connect(args):
+    cfg = guided_config(args)
+    client = Client(cfg,secret(True))
+    print(f'连接目标：{client.host}。先做只读检查，不创建任务。',flush=True)
+    code, probe = probe_connection(client,cfg)
+    print(probe,flush=True)
+    balance,msg = read_balance(client,cfg)
+    offer = plans(cfg)
+    if balance is None:
+        plan = offer[0]
+        print(f'{msg}。余额未知，只建议 {len(plan["selected"])} 条冒烟验证。',flush=True)
+    else:
+        feasible = [p for p in offer if p['selected'] and p['amount'] <= balance]
+        plan = max(feasible,key=lambda p:len(p['selected']),default=None)
+        print(f'当前余额：{balance} {cfg["unit"]}。',flush=True)
+        if plan is None:
+            print(f'余额不足：最低档估算 {offer[0]["amount"]} {cfg["unit"]}。未创建任务。',flush=True)
+            return 2
+    print(f'建议：{plan["name"]}（{len(plan["selected"])} 条），估算 {plan["amount"]} {cfg["unit"]}，含预留，实际扣费由供应商决定。',flush=True)
+    if args.preflight_only or not sys.stdin.isatty():
+        print('只读检查已结束，未创建任务。在本机交互终端使用 connect 可继续确认付费。',flush=True)
+        return 0
+    try:
+        yes = input('确认按以上预算执行？输入“确认”继续，其他输入退出：').strip() == '确认'
+    except (EOFError, KeyboardInterrupt):
+        yes = False
+    if not yes:
+        print('未确认付费，未创建任务。',flush=True)
+        return 0
+    if balance is not None:
+        balance,msg=read_balance(client,cfg)
+        if balance is None:
+            raise Problem('付费前未能复核已知余额，本次未创建任务')
+    out = args.out or str(Path('runs') / f'{dt.datetime.now(dt.timezone.utc):%Y%m%dT%H%M%SZ}-{uuid.uuid4().hex[:6]}')
+    print(f'报告与实时日志目录：{out}',flush=True)
+    options = argparse.Namespace(tier=plan['name'], max_spend=str(plan['amount']), allow_unknown_balance=balance is None,
+                                 confirm=True, out=out, html_only=args.html_only, connection_check=(code,probe))
+    return run(options,cfg,client,offer,balance,msg,plan)
+
+
 def save_summary(out,state):
     pending=out/'.run.json.tmp'; pending.write_text(json.dumps(state,ensure_ascii=False,indent=2),encoding='utf-8'); pending.replace(out/'run.json')
 
@@ -353,7 +431,11 @@ def run(args,cfg,client,offer,balance,message,recommended):
     try: out.mkdir(parents=True,exist_ok=False)
     except FileExistsError: raise Problem('输出目录已存在，请使用新目录以避免覆盖证据') from None
     state=dict(title='Seedance 2.5 验收报告',started_at=timestamp(),base_host=client.host,model=cfg.get('model',MODEL),baseline_model=MODEL,stage='执行中',notes=[message,'预算为估算，不是供应商硬限额；实际扣费待对账。','未运行官方双边对照，接口兼容及底层来源不能据此确认。'],plan=dict(name=plan['name'],total=str(plan['amount']),unit=cfg['unit'],balance=None if balance is None else str(balance),selected_count=len(plan['selected'])),results=[])
-    state['results'] += [default_result('接口一致性','A00','查询余额','pass' if balance is not None else 'blocked',message)]
+    check = getattr(args,'connection_check',None)
+    if check is not None:
+        code, description = check
+        state['results'].append(default_result('接口一致性','A00-GET','只读连接检查','inconclusive',description,http_status=code))
+    state['results'].append(default_result('接口一致性','A00','查询余额','pass' if balance is not None else 'blocked',message))
     save_summary(out,state)
     event(out,dict(phase='开始',detail=f'{len(plan["selected"])} 项付费用例；预算 {plan["amount"]} {cfg["unit"]}'))
     stop=False; ids={}
@@ -386,12 +468,20 @@ def run(args,cfg,client,offer,balance,message,recommended):
 def main():
     os.umask(0o077)
     parser=argparse.ArgumentParser(description=__doc__); sub=parser.add_subparsers(dest='action',required=True)
+    guide=sub.add_parser('connect',help='用 Base URL 直接预查，交互确认后验证')
+    guide.add_argument('--base-url',required=True)
+    guide.add_argument('--config',help='可选：复用同一 Base URL 的供应商配置')
+    guide.add_argument('--preflight-only',action='store_true',help='只做只读检查')
+    guide.add_argument('--out',help='可选：自定义报告目录')
+    guide.add_argument('--html-only',action='store_true')
     for action in ('preflight','run'):
         cmd=sub.add_parser(action); cmd.add_argument('--config',required=True); cmd.add_argument('--prompt-key',action='store_true')
     cmd=sub.choices['run']; cmd.add_argument('--tier',choices=LEVELS); cmd.add_argument('--max-spend',required=True); cmd.add_argument('--confirm',action='store_true'); cmd.add_argument('--allow-unknown-balance',action='store_true'); cmd.add_argument('--out',required=True);cmd.add_argument('--html-only',action='store_true')
     report=sub.add_parser('report'); report.add_argument('--run-json',required=True); report.add_argument('--out',required=True); report.add_argument('--html-only',action='store_true')
     args=parser.parse_args()
     try:
+        if args.action=='connect':
+            return connect(args)
         if args.action=='report':
             out=Path(args.out); out.mkdir(parents=True,exist_ok=False)
             result=render_report(json.loads(Path(args.run_json).read_text()),out,html_only=args.html_only)

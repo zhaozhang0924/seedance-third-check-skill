@@ -16,7 +16,17 @@ ln -s ~/seedance-third-check-skill ~/.claude/skills/seedance-third-check
 
 也可直接运行 Python，无需安装 Skill，不依赖第三方 Python 包。
 
-## 1. 配置与预查（不产生生成任务）
+## 快速开始：只填 Base URL
+
+```bash
+python3 scripts/check.py connect --base-url 'https://provider.example/api/v3'
+```
+
+不必创建配置文件。Key 在本机终端隐藏输入一次（已有 `SEEDANCE_API_KEY` 则不提示）。命令先只读检查接口；同地址有 `config.local.json` 时复用余额映射，否则明确告知余额未知，按标准版刊例建议一条冒烟任务，默认估算约 **¥4.37**（含 30% 预留，不是供应商报价）。已知余额不足时不发任务。
+
+只有你在终端输入「确认」才会创建任务；Key 留在同一进程，无需重输，日志和报告自动写入 `runs/`。只想检查加 `--preflight-only`；非交互运行也只读、不付费。如果任务列表不可用，不能据此判定生成接口不可用；最终仍以付费生成和查询结果为准。精确余额、多模型、指定素材以及自动化可使用下面的高级配置。
+
+## 高级用法 1：配置与预查（不产生生成任务）
 
 在本机复制 `examples/config.json` 为 `config.local.json`。`base_url` 填提供方的 API 前缀，例如 `https://provider.example/api/v3`；`create_path` 和 `query_path` 都拼在该前缀后面。按供应商约定填模型 ID、任务 ID/状态/产物字段 JSON Pointer，以及 `unit` 和 `units_per_cny`。第三方采用不同编辑字段时，可显式设置 `"task_type_field": "reference_task_type"`。
 

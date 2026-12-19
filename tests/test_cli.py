@@ -1,5 +1,7 @@
+import argparse
 import contextlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import io
 import json
 import os
 from pathlib import Path
@@ -8,11 +10,14 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT/'scripts/check.py'
 KEY='mock-key-do-not-store'
 SIGNED='https://cdn.example/clip.mp4?signed=private-example'
+sys.path.insert(0,str(ROOT/'scripts'))
+import check
 
 
 class Fake(BaseHTTPRequestHandler):
@@ -33,6 +38,10 @@ class Fake(BaseHTTPRequestHandler):
             if self.server.mode=='unknown': return self.reply(404,{})
             if self.server.mode=='redirect': return self.reply(302,{},Location='/redirected')
             return self.reply(200,{'data':{'available':self.server.balance,'unit':self.server.unit}})
+        if self.path=='/api/v3/contents/generations/tasks?page_size=1':
+            self.server.probes+=1
+            if self.server.mode=='unauthorized-list': return self.reply(401,{})
+            return self.reply(200,{'items':[]})
         if self.path=='/redirected':
             self.server.redirects+=1;return self.reply(200,{})
         if self.path.startswith('/api/v3/contents/generations/tasks/'):
@@ -56,7 +65,7 @@ class Fake(BaseHTTPRequestHandler):
 def mocked(mode='ok', balance=50000, unit='积分'):
     server=ThreadingHTTPServer(('127.0.0.1',0),Fake)
     server.mode=mode; server.balance=balance; server.unit=unit
-    server.posts=server.queries=server.redirects=0;server.payloads=[]
+    server.posts=server.queries=server.redirects=server.probes=0;server.payloads=[]
     worker=threading.Thread(target=server.serve_forever,daemon=True);worker.start()
     try: yield server
     finally:server.shutdown();server.server_close();worker.join()
@@ -120,6 +129,70 @@ class Acceptance(unittest.TestCase):
         with mocked(mode='slow') as s,tempfile.TemporaryDirectory() as d:
             x=self.command(s,d,*self.run_args(d,'核心'),'--confirm');self.assertEqual(x.returncode,1,x.stderr)
             self.assertEqual(s.posts,1); self.assertIn('可能仍在执行',x.stdout)
+
+
+class QuickConnect(unittest.TestCase):
+    def options(self,d,server=None,**overrides):
+        if server is None:
+            cfg=None; base='https://provider.example/api/v3'
+        else:
+            base=f'http://127.0.0.1:{server.server_port}/api/v3'
+            path=Path(d)/'provider.json'
+            path.write_text(json.dumps(dict(base_url=base,allow_local_http=True,unit='积分',units_per_cny=100,poll_interval_seconds=.05,poll_timeout_seconds=2)),encoding='utf-8')
+            cfg=str(path)
+        params=dict(base_url=base,config=cfg,out=str(Path(d)/'run'),html_only=True,preflight_only=False)
+        return argparse.Namespace(**{**params,**overrides})
+
+    def test_new_user_needs_no_config_and_noninteractive_never_pays(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ,{'SEEDANCE_API_KEY':KEY}), \
+             mock.patch.object(check.sys.stdin,'isatty',return_value=False), mock.patch('builtins.input') as confirm, \
+             mock.patch.object(check.Client,'request',return_value=(200,{'items':[]})) as req, \
+             contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(check.connect(self.options(d)),0)
+            req.assert_called_once_with('GET','/contents/generations/tasks',query={'page_size':1})
+            confirm.assert_not_called()
+            self.assertIn('4.37 CNY',output.getvalue());self.assertIn('余额未知',output.getvalue())
+            self.assertFalse((Path(d)/'run').exists())
+
+    def test_confirmation_uses_same_secret_and_runs_only_one_smoke(self):
+        with mocked() as server,tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ,{'SEEDANCE_API_KEY':KEY}), \
+             mock.patch.object(check.sys.stdin,'isatty',return_value=True), mock.patch('builtins.input',return_value='确认') as confirm, \
+             mock.patch.object(check,'secret',wraps=check.secret) as credentials, contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(check.connect(self.options(d,server)),0)
+            confirm.assert_called_once();credentials.assert_called_once_with(True)
+            self.assertEqual(server.probes,1);self.assertEqual(server.posts,1)
+            self.assertTrue((Path(d)/'run'/'acceptance-report.html').is_file())
+
+    def test_user_declines_never_pays(self):
+        with mocked() as server,tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ,{'SEEDANCE_API_KEY':KEY}), \
+             mock.patch.object(check.sys.stdin,'isatty',return_value=True), mock.patch('builtins.input',return_value='取消'), \
+             contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(check.connect(self.options(d,server)),0)
+            self.assertEqual(server.probes,1);self.assertEqual(server.posts,0)
+
+    def test_known_low_balance_does_not_offer_paid_confirmation(self):
+        with mocked(balance=1) as server,tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ,{'SEEDANCE_API_KEY':KEY}), \
+             mock.patch.object(check.sys.stdin,'isatty',return_value=True), mock.patch('builtins.input') as confirm, \
+             contextlib.redirect_stdout(io.StringIO()) as output:
+            options=self.options(d,server)
+            cfg=Path(options.config); data=json.loads(cfg.read_text(encoding='utf-8'))
+            data['balance']={'path':'/balance','value_pointer':'/data/available','unit_pointer':'/data/unit'}
+            cfg.write_text(json.dumps(data),encoding='utf-8')
+            self.assertEqual(check.connect(options),2)
+            self.assertIn('余额不足',output.getvalue());confirm.assert_not_called();self.assertEqual(server.posts,0)
+
+    def test_http_401_does_not_offer_paid_confirmation(self):
+        with mocked(mode='unauthorized-list') as server,tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ,{'SEEDANCE_API_KEY':KEY}), \
+             mock.patch('builtins.input') as confirm, contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(check.Problem,'HTTP 401'):
+                check.connect(self.options(d,server))
+            confirm.assert_not_called();self.assertEqual(server.posts,0)
+
+    def test_wrong_config_target_is_rejected_without_key_or_requests(self):
+        with mocked() as server,tempfile.TemporaryDirectory() as d, mock.patch.object(check,'secret') as credentials:
+            with self.assertRaisesRegex(check.Problem,'Base URL 与本次地址不同'):
+                check.connect(self.options(d,server,base_url='https://different.example'))
+            credentials.assert_not_called();self.assertEqual(server.probes,0);self.assertEqual(server.posts,0)
 
 
 if __name__=='__main__': unittest.main()
