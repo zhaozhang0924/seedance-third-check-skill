@@ -4,6 +4,8 @@
 
 ## 安装
 
+想让 AI 助手直接安装？复制 [一键接入提示词](INSTALL-PROMPT.md)。默认只安装和做本地检查，不连接第三方 API 或扣积分。
+
 需要 Python 3.9+。生成 PDF 另需 Chrome、Chromium 或兼容的无头浏览器，推荐安装 Noto Sans CJK SC。使用 Claude Code 时，可以先检查仓库，再让 Skill 目录指向克隆目录：
 
 ```bash
