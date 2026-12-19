@@ -1,0 +1,125 @@
+import contextlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPT = ROOT/'scripts/check.py'
+KEY='mock-key-do-not-store'
+SIGNED='https://cdn.example/clip.mp4?signed=private-example'
+
+
+class Fake(BaseHTTPRequestHandler):
+    def log_message(self, format, *args):
+        pass
+
+    def reply(self, status, body, **headers):
+        self.send_response(status)
+        for name,value in headers.items():
+            self.send_header(name,value)
+        self.send_header('Content-Type','application/json');self.end_headers()
+        self.wfile.write(json.dumps(body).encode())
+
+    def do_GET(self):
+        if self.headers.get('Authorization')!='Bearer '+KEY:
+            return self.reply(401,{})
+        if self.path=='/api/v3/balance':
+            if self.server.mode=='unknown': return self.reply(404,{})
+            if self.server.mode=='redirect': return self.reply(302,{},Location='/redirected')
+            return self.reply(200,{'data':{'available':self.server.balance,'unit':self.server.unit}})
+        if self.path=='/redirected':
+            self.server.redirects+=1;return self.reply(200,{})
+        if self.path.startswith('/api/v3/contents/generations/tasks/'):
+            self.server.queries+=1
+            if self.server.mode=='slow': return self.reply(200,{'status':'running'})
+            if self.server.queries==1: return self.reply(200,{'status':'queued'})
+            return self.reply(200,{'status':'succeeded','content':{'video_url':SIGNED},'usage':{'completion_tokens':1234}})
+        self.reply(404,{})
+
+    def do_POST(self):
+        if self.headers.get('Authorization')!='Bearer '+KEY:
+            return self.reply(401,{})
+        self.server.posts+=1
+        body=self.rfile.read(int(self.headers.get('Content-Length','0')))
+        self.server.payloads.append(json.loads(body))
+        if self.server.mode=='broken': return self.reply(502,{'error':KEY})
+        self.reply(200,{'id':f'mock-task-{self.server.posts}'})
+
+
+@contextlib.contextmanager
+def mocked(mode='ok', balance=50000, unit='积分'):
+    server=ThreadingHTTPServer(('127.0.0.1',0),Fake)
+    server.mode=mode; server.balance=balance; server.unit=unit
+    server.posts=server.queries=server.redirects=0;server.payloads=[]
+    worker=threading.Thread(target=server.serve_forever,daemon=True);worker.start()
+    try: yield server
+    finally:server.shutdown();server.server_close();worker.join()
+
+
+class Acceptance(unittest.TestCase):
+    def command(self, server, directory, *args):
+        cfg=dict(base_url=f'http://127.0.0.1:{server.server_port}/api/v3',allow_local_http=True,unit='积分',units_per_cny=100,flash_model='doubao-seedance-2-5-flash-261115',balance=dict(path='/balance',value_pointer='/data/available',unit_pointer='/data/unit'),poll_interval_seconds=.05,poll_timeout_seconds=1)
+        path=Path(directory)/'config.local.json';path.write_text(json.dumps(cfg),encoding='utf-8')
+        return subprocess.run([sys.executable,str(SCRIPT),args[0],'--config',str(path),*args[1:]],text=True,encoding='utf-8',capture_output=True,env={**os.environ,'SEEDANCE_API_KEY':KEY},timeout=12)
+
+    def run_args(self, directory, tier='冒烟'):
+        return ('run','--tier',tier,'--max-spend','50000','--out',str(Path(directory)/'run'),'--html-only')
+
+    def test_preflight_never_creates(self):
+        with mocked(balance=800) as s,tempfile.TemporaryDirectory() as d:
+            x=self.command(s,d,'preflight'); self.assertEqual(x.returncode,0,x.stderr)
+            self.assertIn('推荐：冒烟',x.stdout);self.assertEqual(s.posts,0)
+
+    def test_insufficient_balance_does_not_create(self):
+        with mocked(balance=1) as s,tempfile.TemporaryDirectory() as d:
+            x=self.command(s,d,*self.run_args(d),'--confirm'); self.assertEqual(x.returncode,2,x.stdout)
+            self.assertIn('余额不足',x.stderr);self.assertEqual(s.posts,0)
+
+    def test_missing_confirmation_does_not_create(self):
+        with mocked() as s,tempfile.TemporaryDirectory() as d:
+            x=self.command(s,d,*self.run_args(d)); self.assertEqual(x.returncode,2,x.stdout)
+            self.assertIn('缺少本次付费确认',x.stderr);self.assertEqual(s.posts,0)
+
+    def test_mismatched_balance_unit_does_not_create(self):
+        with mocked(unit='USD') as s,tempfile.TemporaryDirectory() as d:
+            x=self.command(s,d,*self.run_args(d),'--confirm');self.assertEqual(x.returncode,2,x.stdout)
+            self.assertEqual(s.posts,0);self.assertIn('余额：未知',x.stdout)
+
+    def test_balance_redirect_not_followed(self):
+        with mocked(mode='redirect') as s,tempfile.TemporaryDirectory() as d:
+            x=self.command(s,d,'preflight');self.assertEqual(x.returncode,2,x.stdout)
+            self.assertEqual(s.posts,0);self.assertEqual(s.redirects,0)
+
+    def test_create_ambiguity_stops_future_spend(self):
+        with mocked(mode='broken') as s,tempfile.TemporaryDirectory() as d:
+            x=self.command(s,d,*self.run_args(d,'核心'),'--confirm'); self.assertEqual(x.returncode,1,x.stderr)
+            self.assertEqual(s.posts,1);self.assertNotIn(KEY,x.stdout)
+            log=(Path(d)/'run'/'events.jsonl').read_text(encoding='utf-8')
+            self.assertIn('停止后续付费任务',log);self.assertIn('skipped',log);self.assertNotIn(KEY,log)
+
+    def test_run_records_terminal_transition_and_no_secrets(self):
+        with mocked() as s,tempfile.TemporaryDirectory() as d:
+            x=self.command(s,d,*self.run_args(d),'--confirm');self.assertEqual(x.returncode,0,x.stderr)
+            self.assertEqual(s.posts,1);self.assertGreaterEqual(s.queries,2)
+            run=Path(d)/'run'; report=(run/'acceptance-report.html').read_text(encoding='utf-8')
+            self.assertIn('Seedance 2.5 验收报告',report);self.assertIn('未证实',report)
+            log=(run/'events.jsonl').read_text(encoding='utf-8')
+            self.assertIn('queued',log);self.assertIn('succeeded',log)
+            state=json.loads((run/'run.json').read_text()); row=next(r for r in state['results'] if r['id']=='B02-F')
+            self.assertEqual(row['status'],'pass');self.assertEqual(row['evidence']['usage_tokens'],1234)
+            for output in [report,log,x.stdout,(run/'run.json').read_text()]:
+                for secret in [KEY,SIGNED,'mock-task-1']:self.assertNotIn(secret,output)
+
+    def test_timeout_is_not_success(self):
+        with mocked(mode='slow') as s,tempfile.TemporaryDirectory() as d:
+            x=self.command(s,d,*self.run_args(d,'核心'),'--confirm');self.assertEqual(x.returncode,1,x.stderr)
+            self.assertEqual(s.posts,1); self.assertIn('可能仍在执行',x.stdout)
+
+
+if __name__=='__main__': unittest.main()
