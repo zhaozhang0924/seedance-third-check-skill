@@ -6,7 +6,7 @@
 请帮我安装 Seedance 2.5 第三方验收 Skill：
 https://github.com/zhaozhang0924/seedance-third-check-skill
 
-这个 Skill 能检查第三方接口的余额和预算，分档验证 Seedance 2.5 的生成接口，实时输出脱敏日志，最后生成与 MiniMax 验收报告同结构的中文 PDF。
+这个 Skill 能检查第三方接口的余额和预算，分档验证 Seedance 2.5 的生成接口，实时输出脱敏日志，最后生成中文 Seedance 2.5 PDF 验收报告。
 
 按以下方式接入：
 

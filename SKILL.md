@@ -1,6 +1,6 @@
 ---
 name: seedance-third-check
-description: 对明确授权的 Seedance 2.5 第三方 API 查余额、比较预算档位、执行用户批准的异步生成用例，给实时脱敏日志和 MiniMax 同结构的中文 PDF 验收报告。用于需要核验余额、生成能力、付费边界和接口行为的场景。
+description: 对明确授权的 Seedance 2.5 第三方 API 查余额、比较预算档位、执行用户批准的异步生成用例，输出实时脱敏日志和中文 Seedance 2.5 PDF 验收报告。用于需要核验余额、生成能力、付费边界和接口行为的场景。
 ---
 
 # Seedance 2.5 第三方验收

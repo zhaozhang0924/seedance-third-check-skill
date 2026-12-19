@@ -54,7 +54,7 @@ tail -f runs/run-001/events.jsonl
 
 ## 3. PDF 验收报告
 
-`runs/run-001/acceptance-report.pdf` 采用 MiniMax 同类验收报告结构，另附接口、全量用例和结算记录。HTML 同步生成，可传 `--html-only`；若 Chrome 不可用，保留 HTML 并报错提示。已有经过脱敏的 `run.json` 可离线重建报告，不产生调用：
+`runs/run-001/acceptance-report.pdf` 包含测试范围、验收结论、能力与质量观察，以及接口、全量用例和结算记录。HTML 同步生成，可传 `--html-only`；若 Chrome 不可用，保留 HTML 并报错提示。已有经过脱敏的 `run.json` 可离线重建报告，不产生调用：
 
 ```bash
 python3 scripts/check.py report --run-json runs/run-001/run.json --out runs/report-rebuild
