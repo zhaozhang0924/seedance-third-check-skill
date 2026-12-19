@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Run budget-gated, user-authorized Seedance API acceptance checks."""
 import argparse
+from contextlib import contextmanager
 import datetime as dt
 import decimal as dec
 import getpass
@@ -16,6 +17,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+import warnings
 
 from report import render_report
 
@@ -29,6 +31,10 @@ CORE_TEXT = '固定机位。白色桌上的木质积木轻微转动，背景简�
 
 
 class Problem(Exception):
+    pass
+
+
+class KeyRequired(Problem):
     pass
 
 
@@ -111,13 +117,47 @@ class Client:
             return status, None
 
 
-def secret(prompt):
-    key = os.environ.get('SEEDANCE_API_KEY')
-    if not key and prompt and sys.stdin.isatty():
-        key = getpass.getpass('Seedance API Key（不回显）: ')
+@contextmanager
+def terminal_input():
+    if sys.stdin.isatty():
+        yield sys.stdin
+        return
+    try:
+        terminal = open('/dev/tty', encoding='utf-8')
+    except OSError:
+        yield None
+        return
+    with terminal:
+        yield terminal
+
+
+def secret():
+    with terminal_input() as terminal:
+        if terminal is None:
+            raise KeyRequired('当前没有交互终端；请在自己的终端运行同一条命令并按提示输入 API Key。不用设置环境变量，也不要把 Key 发到聊天。')
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter('error', getpass.GetPassWarning)
+                key = getpass.getpass('本次测试的 API Key（不回显、不保存）: ')
+        except (EOFError, KeyboardInterrupt, getpass.GetPassWarning):
+            raise KeyRequired('未能安全读取 API Key；未发送请求。请在自己的交互终端重试。') from None
     if not key or not re.fullmatch(r'[!-~]+', key):
-        raise Problem('请通过 SEEDANCE_API_KEY 或 --prompt-key 在本地提供有效 Key，勿粘贴到聊天')
+        raise KeyRequired('没有收到有效的 API Key；未发送请求。')
     return key
+
+
+def confirm_payment():
+    with terminal_input() as terminal:
+        if terminal is None:
+            return False
+        try:
+            prompt = '确认按以上预算执行？输入“确认”继续，其他输入退出：'
+            if terminal is sys.stdin:
+                return input(prompt).strip() == '确认'
+            print(prompt, end='', file=sys.stderr, flush=True)
+            return terminal.readline().strip() == '确认'
+        except (EOFError, KeyboardInterrupt):
+            return False
 
 
 def read_balance(client, cfg):
@@ -345,17 +385,17 @@ def normalized_base(base):
 
 def guided_config(args):
     base = normalized_base(args.base_url)
+    cfg = {'base_url':base,'unit':'CNY','units_per_cny':1}
     if args.config:
         existing = config(args.config)
         if normalized_base(existing['base_url']) != base:
             raise Problem('配置的 Base URL 与本次地址不同；未发送 Key')
-        return {**existing, 'base_url':base}
-    local = Path('config.local.json')
-    if local.is_file():
-        existing = config(local)
-        if normalized_base(existing['base_url']) == base:
-            return {**existing, 'base_url':base}
-    return {'base_url':base,'unit':'CNY','units_per_cny':1}
+        cfg.update({**existing,'base_url':base})
+    if args.model is not None:
+        if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._:/@-]{0,127}',args.model):
+            raise Problem('Model ID 格式无效；未发送请求')
+        cfg['model'] = args.model
+    return cfg
 
 
 def probe_connection(client, cfg):
@@ -366,13 +406,13 @@ def probe_connection(client, cfg):
     if 300 <= code < 400 or code >= 500 or code == 429:
         raise Problem(f'只读请求 HTTP {code}：接口暂不可确认；未创建任务')
     if isinstance(obj, dict) and isinstance(obj.get('items'), list):
-        return code,'只读任务列表返回了预期结构；未创建任务'
+        return code,'带 Key 的只读请求返回了预期列表结构；这不证明 Key 有生成权限，未创建任务'
     return code,f'只读请求 HTTP {code}，未确认标准列表行为；不据此判断生成接口可用性'
 
 
 def connect(args):
     cfg = guided_config(args)
-    client = Client(cfg,secret(True))
+    client = Client(cfg,secret())
     print(f'连接目标：{client.host}。先做只读检查，不创建任务。',flush=True)
     code, probe = probe_connection(client,cfg)
     print(probe,flush=True)
@@ -389,14 +429,10 @@ def connect(args):
             print(f'余额不足：最低档估算 {offer[0]["amount"]} {cfg["unit"]}。未创建任务。',flush=True)
             return 2
     print(f'建议：{plan["name"]}（{len(plan["selected"])} 条），估算 {plan["amount"]} {cfg["unit"]}，含预留，实际扣费由供应商决定。',flush=True)
-    if args.preflight_only or not sys.stdin.isatty():
-        print('只读检查已结束，未创建任务。在本机交互终端使用 connect 可继续确认付费。',flush=True)
+    if args.preflight_only:
+        print('只读检查已结束，未创建任务。',flush=True)
         return 0
-    try:
-        yes = input('确认按以上预算执行？输入“确认”继续，其他输入退出：').strip() == '确认'
-    except (EOFError, KeyboardInterrupt):
-        yes = False
-    if not yes:
+    if not confirm_payment():
         print('未确认付费，未创建任务。',flush=True)
         return 0
     if balance is not None:
@@ -470,12 +506,13 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__); sub=parser.add_subparsers(dest='action',required=True)
     guide=sub.add_parser('connect',help='用 Base URL 直接预查，交互确认后验证')
     guide.add_argument('--base-url',required=True)
-    guide.add_argument('--config',help='可选：复用同一 Base URL 的供应商配置')
+    guide.add_argument('--model',help='可选：此供应商的 Model ID；缺省使用 Seedance 2.5 标准版')
+    guide.add_argument('--config',help='高级用法：为当前地址显式指定接口和余额配置')
     guide.add_argument('--preflight-only',action='store_true',help='只做只读检查')
     guide.add_argument('--out',help='可选：自定义报告目录')
     guide.add_argument('--html-only',action='store_true')
     for action in ('preflight','run'):
-        cmd=sub.add_parser(action); cmd.add_argument('--config',required=True); cmd.add_argument('--prompt-key',action='store_true')
+        cmd=sub.add_parser(action); cmd.add_argument('--config',required=True)
     cmd=sub.choices['run']; cmd.add_argument('--tier',choices=LEVELS); cmd.add_argument('--max-spend',required=True); cmd.add_argument('--confirm',action='store_true'); cmd.add_argument('--allow-unknown-balance',action='store_true'); cmd.add_argument('--out',required=True);cmd.add_argument('--html-only',action='store_true')
     report=sub.add_parser('report'); report.add_argument('--run-json',required=True); report.add_argument('--out',required=True); report.add_argument('--html-only',action='store_true')
     args=parser.parse_args()
@@ -486,10 +523,12 @@ def main():
             out=Path(args.out); out.mkdir(parents=True,exist_ok=False)
             result=render_report(json.loads(Path(args.run_json).read_text()),out,html_only=args.html_only)
             print(json.dumps(result,ensure_ascii=False)); return int('error' in result)
-        cfg=config(args.config); offer=plans(cfg); client=Client(cfg,secret(args.prompt_key))
+        cfg=config(args.config); offer=plans(cfg); client=Client(cfg,secret())
         balance,msg=read_balance(client,cfg); recommended=show_plan(cfg,balance,msg,offer)
         if args.action=='preflight': return 0 if recommended is not None else 2
         return run(args,cfg,client,offer,balance,msg,recommended)
+    except KeyRequired as err:
+        print(f'停止：{err}',file=sys.stderr); return 3
     except Problem as err:
         print(f'停止：{err}',file=sys.stderr); return 2
     except (KeyError,TypeError,ValueError,OSError,dec.InvalidOperation):

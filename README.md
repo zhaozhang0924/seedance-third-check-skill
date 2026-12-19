@@ -22,9 +22,9 @@ ln -s ~/seedance-third-check-skill ~/.claude/skills/seedance-third-check
 python3 scripts/check.py connect --base-url 'https://provider.example/api/v3'
 ```
 
-不必创建配置文件。Key 在本机终端隐藏输入一次（已有 `SEEDANCE_API_KEY` 则不提示）。命令先只读检查接口；同地址有 `config.local.json` 时复用余额映射，否则明确告知余额未知，按标准版刊例建议一条冒烟任务，默认估算约 **¥4.37**（含 30% 预留，不是供应商报价）。已知余额不足时不发任务。
+不用配置文件或环境变量。脚本会隐藏提示输入**本次供应商的 Key**，只用于这一进程，不保存。默认使用 Seedance 2.5 标准版；如果供应商给了不同的 Model ID，在命令后加 `--model <ID>`。如果没有显式提供高级余额映射，先说明余额未知，再按标准版刊例建议一条冒烟任务，估算约 **¥4.37**（含 30% 预留，不是供应商报价）。
 
-只有你在终端输入「确认」才会创建任务；Key 留在同一进程，无需重输，日志和报告自动写入 `runs/`。只想检查加 `--preflight-only`；非交互运行也只读、不付费。如果任务列表不可用，不能据此判定生成接口不可用；最终仍以付费生成和查询结果为准。精确余额、多模型、指定素材以及自动化可使用下面的高级配置。
+只有你在终端输入「确认」才会创建任务；Key 留在同一进程，无需重输，日志和报告自动写入 `runs/`。只想检查加 `--preflight-only`；没有交互终端时不读取 Key、不发送请求。如果任务列表不可用，不能据此判定生成接口不可用；最终仍以付费生成和查询结果为准。精确余额、多模型、指定素材以及自动化可使用下面的高级配置。
 
 ## 高级用法 1：配置与预查（不产生生成任务）
 
@@ -42,15 +42,15 @@ Seedance 生成协议没有通用查余额路径。按已知供应商文档启�
 
 ```bash
 cd ~/seedance-third-check-skill
-python3 scripts/check.py preflight --config config.local.json --prompt-key
+python3 scripts/check.py connect --base-url 'https://provider.example/api/v3' --config config.local.json
 ```
 
-使用 `--prompt-key` 在终端隐藏输入；非交互场景用 `SEEDANCE_API_KEY` 注入。不要把 Key 放在聊天、命令参数、Git、素材 URL 或配置文件中。检查输出推荐后，再确认是否付费。
+用同一条命令输入 Key、预查和确认，避免两次输入。如果只是预查，可加 `--preflight-only`。不要把 Key 放在聊天、命令参数、Git、素材 URL 或配置文件中。
 
 ## 2. 授权执行和实时日志
 
 ```bash
-python3 scripts/check.py run --config config.local.json --prompt-key \
+python3 scripts/check.py run --config config.local.json \
   --tier 核心 --max-spend 5000 --confirm --out runs/run-001
 ```
 

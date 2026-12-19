@@ -295,8 +295,7 @@ def _print_pdf(html_path: Path, pdf_path: Path) -> str | None:
                        "--host-resolver-rules=MAP * ~NOTFOUND", "--no-proxy-server", "--no-pdf-header-footer",
                        f"--user-data-dir={workspace / 'chrome'}", f"--print-to-pdf={output}",
                        html_path.as_uri()]
-            env = {key: value for key, value in os.environ.items() if key != "SEEDANCE_API_KEY"}
-            process = subprocess.run(command, capture_output=True, timeout=45, check=False, env=env)
+            process = subprocess.run(command, capture_output=True, timeout=45, check=False)
             if process.returncode != 0:
                 lines = process.stderr.decode("utf-8", errors="replace").strip().splitlines()
                 detail = f"：{lines[-1][:350]}" if lines else ""
