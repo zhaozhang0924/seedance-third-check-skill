@@ -1,8 +1,8 @@
-import argparse
 import contextlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -12,209 +12,401 @@ import unittest
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
-SCRIPT = ROOT/'scripts/check.py'
-KEY='mock-key-do-not-store'
-SIGNED='https://cdn.example/clip.mp4?signed=private-example'
-sys.path.insert(0,str(ROOT/'scripts'))
+SCRIPT = ROOT / 'scripts/check.py'
+KEY = 'mock-key-do-not-store'
+SIGNED_QUERY = '?signed=private-token-xyz'
+sys.path.insert(0, str(ROOT / 'scripts'))
 import check
 
 
-class Fake(BaseHTTPRequestHandler):
+class FakeProvider(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         pass
 
     def reply(self, status, body, **headers):
         self.send_response(status)
-        for name,value in headers.items():
-            self.send_header(name,value)
-        self.send_header('Content-Type','application/json');self.end_headers()
-        self.wfile.write(json.dumps(body).encode())
+        for name, value in headers.items():
+            self.send_header(name, value)
+        self.send_header('Content-Type', 'application/json')
+        self.end_headers()
+        self.wfile.write(json.dumps(body).encode('utf-8'))
+
+    def reply_bytes(self, status, data: bytes, content_type='video/mp4'):
+        self.send_response(status)
+        self.send_header('Content-Type', content_type)
+        self.send_header('Content-Length', str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
 
     def do_GET(self):
-        if self.headers.get('Authorization')!='Bearer '+KEY:
-            return self.reply(401,{})
-        if self.path=='/api/v3/balance':
-            if self.server.mode=='unknown': return self.reply(404,{})
-            if self.server.mode=='redirect': return self.reply(302,{},Location='/redirected')
-            return self.reply(200,{'data':{'available':self.server.balance,'unit':self.server.unit}})
-        if self.path=='/api/v3/contents/generations/tasks?page_size=1':
-            self.server.probes+=1
-            if self.server.mode=='unauthorized-list': return self.reply(401,{})
-            return self.reply(200,{'items':[]})
-        if self.path=='/redirected':
-            self.server.redirects+=1;return self.reply(200,{})
-        if self.path.startswith('/api/v3/contents/generations/tasks/'):
-            self.server.queries+=1
-            if self.server.mode=='slow': return self.reply(200,{'status':'running'})
-            if self.server.queries==1: return self.reply(200,{'status':'queued'})
-            return self.reply(200,{'status':'succeeded','content':{'video_url':SIGNED},'usage':{'completion_tokens':1234}})
-        self.reply(404,{})
+        # Media download does not require API Key
+        if self.path.startswith('/media/'):
+            return self.reply_bytes(200, b'\x00\x00\x00\x18ftypmp42mockvideo')
+
+        if self.headers.get('Authorization') != 'Bearer ' + KEY:
+            return self.reply(401, {'error': {'code': 'invalid_api_key', 'message': f'bad key {KEY}'}})
+
+        if self.path in ('/api/v3/balance', '/v1/balance', '/account/balance') or self.path.startswith('/account/balance?'):
+            if self.server.mode == 'unknown-balance':
+                return self.reply(404, {})
+            if self.server.mode == 'redirect':
+                return self.reply(302, {}, Location='/redirected')
+            return self.reply(200, {'data': {'available': self.server.balance, 'unit': self.server.unit}})
+
+        if self.path == '/redirected':
+            self.server.redirects += 1
+            return self.reply(200, {})
+
+        if self.path == '/v1/models':
+            return self.reply(200, {'data': [{'id': 'mijing-seedance-2.5'}, {'id': 'other-model'}]})
+
+        if self.path.startswith('/api/v3/contents/generations/tasks?'):
+            self.server.probes += 1
+            if self.server.mode == 'unauthorized-list':
+                return self.reply(401, {'error': {'code': 'unauthorized'}})
+            if self.server.mode == 'no-list':
+                return self.reply(404, {'error': {'message': 'not found'}})
+            items = [{'id': tid, 'status': 'succeeded'} for tid in self.server.created_ids]
+            return self.reply(200, {'items': items})
+
+        if self.path.startswith('/v1/videos/generations?'):
+            self.server.probes += 1
+            if self.server.mode == 'v1-third-party':
+                return self.reply(404, {'error': {'message': 'list disabled'}})
+            return self.reply(200, {'items': []})
+
+        if self.path.startswith('/api/v3/contents/generations/tasks/') or self.path.startswith('/v1/videos/generations/'):
+            with self.server.lock:
+                self.server.queries += 1
+                q_num = self.server.queries
+            tid = self.path.rsplit('/', 1)[-1]
+            media_url = f'http://127.0.0.1:{self.server.server_port}/media/{tid}.mp4{SIGNED_QUERY}'
+            if self.server.mode == 'slow':
+                return self.reply(200, {'status': 'running'})
+            if self.server.mode == 'non-standard-status':
+                if q_num % 2 == 1:
+                    return self.reply(200, {'state': 'PROCESSING'})
+                return self.reply(200, {
+                    'state': 'SUCCESS',
+                    'model': 'upstream-other-model',
+                    'data': {'video_url': media_url},
+                    'usage': {'total_tokens': 50000},
+                })
+            if self.server.mode == 'v1-third-party':
+                return self.reply(200, {
+                    'status': 'completed',
+                    'model': 'mijing-seedance-2.5',
+                    'video_url': media_url,
+                    'usage': {'completion_tokens': 40000},
+                })
+            # Standard official Ark shape
+            if q_num % 2 == 1 and not self.server.fast_complete:
+                return self.reply(200, {'id': tid, 'status': 'queued'})
+            return self.reply(200, {
+                'id': tid,
+                'model': self.server.last_model or check.MODEL,
+                'status': 'succeeded',
+                'content': {'video_url': media_url, 'last_frame_url': media_url},
+                'duration': 4,
+                'generate_audio': False,
+                'usage': {'completion_tokens': 39000},
+            })
+
+        self.reply(404, {})
 
     def do_POST(self):
-        if self.headers.get('Authorization')!='Bearer '+KEY:
-            return self.reply(401,{})
-        self.server.posts+=1
-        body=self.rfile.read(int(self.headers.get('Content-Length','0')))
-        self.server.payloads.append(json.loads(body))
-        if self.server.mode=='broken': return self.reply(502,{'error':KEY})
-        self.reply(200,{'id':f'mock-task-{self.server.posts}'})
+        if self.headers.get('Authorization') != 'Bearer ' + KEY:
+            return self.reply(401, {'error': {'code': 'invalid_api_key'}})
+        length = int(self.headers.get('Content-Length', '0'))
+        body = json.loads(self.rfile.read(length))
+        with self.server.lock:
+            self.server.posts += 1
+            post_num = self.server.posts
+            self.server.payloads.append(body)
+            self.server.last_model = body.get('model')
+
+        # Negative param check
+        if body.get('duration') == 999:
+            if self.server.mode == 'silent-ignore-invalid':
+                tid = f'mock-invalid-{post_num}'
+                self.server.created_ids.append(tid)
+                return self.reply(200, {'id': tid})
+            return self.reply(400, {'error': {'code': 'InvalidParameter', 'message': f'duration out of range for {KEY}'}})
+
+        if self.server.mode == 'partial-400' and body.get('generate_audio') is True:
+            return self.reply(400, {'error': {'code': 'AudioNotSupported', 'message': f'audio unsupported for key {KEY}'}})
+
+        if self.server.mode == 'broken':
+            return self.reply(502, {'error': {'code': 'BadGateway', 'message': KEY}})
+
+        tid = f'mock-task-{post_num}'
+        with self.server.lock:
+            self.server.created_ids.append(tid)
+        if self.server.mode == 'non-standard-status':
+            return self.reply(200, {'data': {'task_id': tid}})
+        return self.reply(200, {'id': tid})
+
+    def do_DELETE(self):
+        if self.headers.get('Authorization') != 'Bearer ' + KEY:
+            return self.reply(401, {})
+        with self.server.lock:
+            self.server.deletes += 1
+        return self.reply(200, {})
 
 
 @contextlib.contextmanager
-def mocked(mode='ok', balance=50000, unit='积分'):
-    server=ThreadingHTTPServer(('127.0.0.1',0),Fake)
-    server.mode=mode; server.balance=balance; server.unit=unit
-    server.posts=server.queries=server.redirects=server.probes=0;server.payloads=[]
-    worker=threading.Thread(target=server.serve_forever,daemon=True);worker.start()
-    try: yield server
-    finally:server.shutdown();server.server_close();worker.join()
+def mocked(mode='ok', balance=50000, unit='CNY', fast_complete=False):
+    server = ThreadingHTTPServer(('127.0.0.1', 0), FakeProvider)
+    server.mode = mode
+    server.balance = balance
+    server.unit = unit
+    server.fast_complete = fast_complete
+    server.posts = server.queries = server.redirects = server.probes = server.deletes = 0
+    server.payloads = []
+    server.created_ids = []
+    server.last_model = None
+    server.lock = threading.Lock()
+    worker = threading.Thread(target=server.serve_forever, daemon=True)
+    worker.start()
+    try:
+        yield server
+    finally:
+        server.shutdown()
+        server.server_close()
+        worker.join()
 
 
-class Acceptance(unittest.TestCase):
-    def command(self, server, directory, *args):
-        cfg=dict(base_url=f'http://127.0.0.1:{server.server_port}/api/v3',allow_local_http=True,unit='积分',units_per_cny=100,flash_model='doubao-seedance-2-5-flash-261115',balance=dict(path='/balance',value_pointer='/data/available',unit_pointer='/data/unit'),poll_interval_seconds=.05,poll_timeout_seconds=1)
-        path=Path(directory)/'config.local.json';path.write_text(json.dumps(cfg),encoding='utf-8')
-        argv=[str(SCRIPT),args[0],'--config',str(path),*args[1:]]
+def fake_ffprobe(width=832, height=480, duration=4.0, has_audio=False):
+    def _probe(path):
+        return {
+            'decode_ok': True,
+            'container': 'mov,mp4,m4a,3gp,3g2,mj2',
+            'size_bytes': 123456,
+            'width': width,
+            'height': height,
+            'video_codec': 'h264',
+            'pix_fmt': 'yuv420p',
+            'fps': 24.0,
+            'actual_duration': duration,
+            'has_audio': has_audio,
+            'audio_codec': 'aac' if has_audio else None,
+        }
+    return _probe
+
+
+class SeedanceCheckTests(unittest.TestCase):
+    def invoke(self, argv, env_key=KEY):
         stdout, stderr = io.StringIO(), io.StringIO()
-        with mock.patch.object(check.sys,'argv',argv), mock.patch.object(check,'secret',return_value=KEY), \
+        env = dict(os.environ)
+        if env_key is None:
+            env.pop('SEEDANCE_API_KEY', None)
+            env.pop('VIDEO_EVAL_API_KEY', None)
+        else:
+            env['SEEDANCE_API_KEY'] = env_key
+        with mock.patch.dict(os.environ, env, clear=True), \
+             mock.patch.object(check.sys, 'argv', [str(SCRIPT), *argv]), \
              contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
-            code=check.main()
-        return subprocess.CompletedProcess(argv,code,stdout.getvalue(),stderr.getvalue())
+            code = check.main()
+        return subprocess.CompletedProcess(argv, code, stdout.getvalue(), stderr.getvalue())
 
-    def run_args(self, directory, tier='冒烟'):
-        return ('run','--tier',tier,'--max-spend','50000','--out',str(Path(directory)/'run'),'--html-only')
+    def make_config(self, directory, server, path_suffix='/api/v3', **extra):
+        cfg = {
+            'base_url': f'http://127.0.0.1:{server.server_port}{path_suffix}',
+            'allow_local_http': True,
+            'unit': 'CNY',
+            'units_per_cny': 1,
+            'poll_interval_seconds': 0.05,
+            'poll_timeout_seconds': 2,
+            **extra,
+        }
+        p = Path(directory) / 'config.local.json'
+        p.write_text(json.dumps(cfg), encoding='utf-8')
+        return str(p)
 
-    def test_preflight_never_creates(self):
-        with mocked(balance=800) as s,tempfile.TemporaryDirectory() as d:
-            x=self.command(s,d,'preflight'); self.assertEqual(x.returncode,0,x.stderr)
-            self.assertIn('推荐：冒烟',x.stdout);self.assertEqual(s.posts,0)
+    def test_mode_and_style_detection(self):
+        self.assertEqual(check.normalized_base('https://ark.cn-beijing.volces.com'), 'https://ark.cn-beijing.volces.com/api/v3')
+        self.assertEqual(check.detect_mode('https://ark.cn-beijing.volces.com/api/v3', 'auto'), 'official')
+        self.assertEqual(check.detect_mode('https://gmx.pengyoo.com/v1', 'auto'), 'third-party')
+        self.assertEqual(check.detect_api_style('https://gmx.pengyoo.com/v1', 'third-party', 'auto'), 'v1_openai')
+        self.assertEqual(check.detect_api_style('https://ark.cn-beijing.volces.com/api/v3', 'official', 'auto'), 'v3_ark')
 
-    def test_insufficient_balance_does_not_create(self):
-        with mocked(balance=1) as s,tempfile.TemporaryDirectory() as d:
-            x=self.command(s,d,*self.run_args(d),'--confirm'); self.assertEqual(x.returncode,2,x.stdout)
-            self.assertIn('余额不足',x.stderr);self.assertEqual(s.posts,0)
+    def test_low_balance_warns_but_does_not_block(self):
+        with mocked(balance=0.5, fast_complete=True) as s, tempfile.TemporaryDirectory() as d, \
+             mock.patch.object(check, 'probe_media_ffprobe', side_effect=fake_ffprobe(832, 480, 4.0, False)):
+            cfg = self.make_config(d, s, balance={'path': '/balance', 'value_pointer': '/data/available', 'unit_pointer': '/data/unit'})
+            out = Path(d) / 'run'
+            res = self.invoke(['verify', '--config', cfg, '--cases', 'B02-F', '--out', str(out), '--html-only'])
+            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+            self.assertIn('低于本次参考估算', res.stdout)
+            self.assertEqual(s.posts, 1)
+            state = json.loads((out / 'run.json').read_text(encoding='utf-8'))
+            self.assertTrue(any('低于本次参考估算' in n for n in state['notes']))
 
-    def test_missing_confirmation_does_not_create(self):
-        with mocked() as s,tempfile.TemporaryDirectory() as d:
-            x=self.command(s,d,*self.run_args(d)); self.assertEqual(x.returncode,2,x.stdout)
-            self.assertIn('缺少本次付费确认',x.stderr);self.assertEqual(s.posts,0)
+    def test_unknown_balance_proceeds_directly(self):
+        with mocked(mode='unknown-balance', fast_complete=True) as s, tempfile.TemporaryDirectory() as d, \
+             mock.patch.object(check, 'probe_media_ffprobe', side_effect=fake_ffprobe(832, 480, 4.0, False)):
+            cfg = self.make_config(d, s)
+            out = Path(d) / 'run'
+            res = self.invoke(['verify', '--config', cfg, '--cases', 'B02-F', '--out', str(out), '--html-only'])
+            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+            self.assertEqual(s.posts, 1)
 
-    def test_mismatched_balance_unit_does_not_create(self):
-        with mocked(unit='USD') as s,tempfile.TemporaryDirectory() as d:
-            x=self.command(s,d,*self.run_args(d),'--confirm');self.assertEqual(x.returncode,2,x.stdout)
-            self.assertEqual(s.posts,0);self.assertIn('余额：未知',x.stdout)
+    def test_preflight_only_never_creates_tasks(self):
+        with mocked(balance=1) as s, tempfile.TemporaryDirectory() as d:
+            cfg = self.make_config(d, s, balance={'path': '/balance', 'value_pointer': '/data/available'})
+            res = self.invoke(['verify', '--config', cfg, '--preflight-only'])
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(s.posts, 0)
 
     def test_balance_redirect_not_followed(self):
-        with mocked(mode='redirect') as s,tempfile.TemporaryDirectory() as d:
-            x=self.command(s,d,'preflight');self.assertEqual(x.returncode,2,x.stdout)
-            self.assertEqual(s.posts,0);self.assertEqual(s.redirects,0)
+        with mocked(mode='redirect') as s, tempfile.TemporaryDirectory() as d:
+            cfg = self.make_config(d, s, balance={'path': '/balance', 'value_pointer': '/data/available'})
+            res = self.invoke(['verify', '--config', cfg, '--preflight-only'])
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(s.redirects, 0)
 
-    def test_create_ambiguity_stops_future_spend(self):
-        with mocked(mode='broken') as s,tempfile.TemporaryDirectory() as d:
-            x=self.command(s,d,*self.run_args(d,'核心'),'--confirm'); self.assertEqual(x.returncode,1,x.stderr)
-            self.assertEqual(s.posts,1);self.assertNotIn(KEY,x.stdout)
-            log=(Path(d)/'run'/'events.jsonl').read_text(encoding='utf-8')
-            self.assertIn('停止后续付费任务',log);self.assertIn('skipped',log);self.assertNotIn(KEY,log)
+    def test_official_mode_strict_check_and_list_consistency(self):
+        with mocked() as s, tempfile.TemporaryDirectory() as d:
+            def adaptive_probe(path):
+                # B02-AUD gets audio, B02-F gets silent
+                has_aud = 'B02-AUD' in str(path) or s.posts >= 3
+                return fake_ffprobe(832, 480, 4.0, has_aud)(path)
 
-    def test_run_records_terminal_transition_and_no_secrets(self):
-        with mocked() as s,tempfile.TemporaryDirectory() as d:
-            x=self.command(s,d,*self.run_args(d),'--confirm');self.assertEqual(x.returncode,0,x.stderr)
-            self.assertEqual(s.posts,1);self.assertGreaterEqual(s.queries,2)
-            run=Path(d)/'run'; report=(run/'acceptance-report.html').read_text(encoding='utf-8')
-            self.assertIn('Seedance 2.5 验收报告',report);self.assertIn('未证实',report)
-            log=(run/'events.jsonl').read_text(encoding='utf-8')
-            self.assertIn('queued',log);self.assertIn('succeeded',log)
-            state=json.loads((run/'run.json').read_text()); row=next(r for r in state['results'] if r['id']=='B02-F')
-            self.assertEqual(row['status'],'pass');self.assertEqual(row['evidence']['usage_tokens'],1234)
-            for output in [report,log,x.stdout,(run/'run.json').read_text()]:
-                for secret in [KEY,SIGNED,'mock-task-1']:self.assertNotIn(secret,output)
+            with mock.patch.object(check, 'probe_media_ffprobe', side_effect=adaptive_probe):
+                cfg = self.make_config(d, s)
+                out = Path(d) / 'run'
+                res = self.invoke(['verify', '--config', cfg, '--mode', 'official', '--tier', '冒烟', '--out', str(out), '--html-only'])
+                self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+                state = json.loads((out / 'run.json').read_text(encoding='utf-8'))
+                by_id = {r['id']: r for r in state['results']}
+                self.assertEqual(by_id['N01']['status'], 'pass')
+                self.assertEqual(by_id['B02-F']['status'], 'pass')
+                self.assertTrue(by_id['B02-F']['evidence']['output_verified'])
+                self.assertIn('token_ratio', by_id['B02-F']['evidence'])
+                self.assertEqual(by_id['A01-LIST']['status'], 'pass')
+                report_html = (out / 'acceptance-report.html').read_text(encoding='utf-8')
+                self.assertIn('官方直连', report_html)
+                self.assertIn('成片 ffprobe 实测规格', report_html)
+                # Verify secret / signed URL / raw task ID never leak
+                for blob in (report_html, (out / 'run.json').read_text(encoding='utf-8'), (out / 'events.jsonl').read_text(encoding='utf-8'), res.stdout):
+                    self.assertNotIn(KEY, blob)
+                    self.assertNotIn('private-token-xyz', blob)
+                    self.assertNotIn('mock-task-2', blob)
 
-    def test_timeout_is_not_success(self):
-        with mocked(mode='slow') as s,tempfile.TemporaryDirectory() as d:
-            x=self.command(s,d,*self.run_args(d,'核心'),'--confirm');self.assertEqual(x.returncode,1,x.stderr)
-            self.assertEqual(s.posts,1); self.assertIn('可能仍在执行',x.stdout)
+    def test_official_mode_rejects_non_standard_status(self):
+        with mocked(mode='non-standard-status') as s, tempfile.TemporaryDirectory() as d:
+            cfg = self.make_config(d, s)
+            out = Path(d) / 'run'
+            res = self.invoke(['verify', '--config', cfg, '--mode', 'official', '--cases', 'B02-F', '--out', str(out), '--html-only'])
+            self.assertEqual(res.returncode, 1)
+            state = json.loads((out / 'run.json').read_text(encoding='utf-8'))
+            row = next(r for r in state['results'] if r['id'] == 'B02-F')
+            self.assertEqual(row['status'], 'fail')
+
+    def test_third_party_v1_auto_model_provider_and_deviations(self):
+        with mocked(mode='v1-third-party', fast_complete=True) as s, tempfile.TemporaryDirectory() as d, \
+             mock.patch.object(check, 'probe_media_ffprobe', side_effect=fake_ffprobe(832, 480, 4.0, False)):
+            cfg = self.make_config(d, s, path_suffix='/v1')
+            out = Path(d) / 'run'
+            res = self.invoke(['verify', '--config', cfg, '--mode', 'third-party', '--provider', 'mijing', '--cases', 'B02-F', '--out', str(out), '--html-only'])
+            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+            self.assertEqual(s.payloads[0]['provider'], 'mijing')
+            self.assertEqual(s.payloads[0]['model'], 'mijing-seedance-2.5')
+            state = json.loads((out / 'run.json').read_text(encoding='utf-8'))
+            by_id = {r['id']: r for r in state['results']}
+            self.assertEqual(by_id['B02-F']['status'], 'pass')
+            devs = by_id['B02-F']['evidence'].get('protocol_deviations', [])
+            self.assertTrue(any('completed' in item for item in devs))
+            self.assertTrue(any('/video_url' in item for item in devs))
+            self.assertEqual(by_id['A01-LIST']['status'], 'blocked')
+            report_html = (out / 'acceptance-report.html').read_text(encoding='utf-8')
+            self.assertIn('协议与回显差异汇总', report_html)
+
+    def test_third_party_non_standard_status_normalized_and_recorded(self):
+        with mocked(mode='non-standard-status') as s, tempfile.TemporaryDirectory() as d, \
+             mock.patch.object(check, 'probe_media_ffprobe', side_effect=fake_ffprobe(832, 480, 4.0, False)):
+            cfg = self.make_config(d, s)
+            out = Path(d) / 'run'
+            res = self.invoke(['verify', '--config', cfg, '--mode', 'third-party', '--cases', 'B02-F', '--out', str(out), '--html-only'])
+            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+            state = json.loads((out / 'run.json').read_text(encoding='utf-8'))
+            row = next(r for r in state['results'] if r['id'] == 'B02-F')
+            self.assertEqual(row['status'], 'pass')
+            devs = row['evidence']['protocol_deviations']
+            self.assertTrue(any('SUCCESS' in d_item for d_item in devs))
+            self.assertTrue(any('回显不一致' in d_item for d_item in devs))
+
+    def test_third_party_400_redacts_key_and_continues_remaining_cases(self):
+        with mocked(mode='partial-400', fast_complete=True) as s, tempfile.TemporaryDirectory() as d, \
+             mock.patch.object(check, 'probe_media_ffprobe', side_effect=fake_ffprobe(832, 480, 4.0, False)):
+            cfg = self.make_config(d, s)
+            out = Path(d) / 'run'
+            res = self.invoke(['verify', '--config', cfg, '--cases', 'B02-AUD,B02-F', '--out', str(out), '--html-only'])
+            self.assertEqual(res.returncode, 1)
+            state = json.loads((out / 'run.json').read_text(encoding='utf-8'))
+            by_id = {r['id']: r for r in state['results']}
+            self.assertEqual(by_id['B02-AUD']['status'], 'fail')
+            self.assertEqual(by_id['B02-AUD']['evidence']['error_code'], 'AudioNotSupported')
+            self.assertNotIn(KEY, by_id['B02-AUD']['detail'])
+            self.assertEqual(by_id['B02-F']['status'], 'pass')
+
+    def test_resolution_downgrade_detected_by_ffprobe(self):
+        with mocked(fast_complete=True) as s, tempfile.TemporaryDirectory() as d, \
+             mock.patch.object(check, 'probe_media_ffprobe', side_effect=fake_ffprobe(832, 480, 4.0, False)):
+            cfg = self.make_config(d, s)
+            out = Path(d) / 'run'
+            res = self.invoke(['verify', '--config', cfg, '--cases', 'B02-720', '--out', str(out), '--html-only'])
+            self.assertEqual(res.returncode, 1)
+            state = json.loads((out / 'run.json').read_text(encoding='utf-8'))
+            row = next(r for r in state['results'] if r['id'] == 'B02-720')
+            self.assertEqual(row['status'], 'fail')
+            self.assertIn('疑似降配', row['detail'])
+
+    def test_silent_ignore_invalid_param_detected_and_cancelled(self):
+        with mocked(mode='silent-ignore-invalid') as s, tempfile.TemporaryDirectory() as d:
+            cfg = self.make_config(d, s)
+            out = Path(d) / 'run'
+            res = self.invoke(['verify', '--config', cfg, '--cases', 'N01', '--out', str(out), '--html-only'])
+            self.assertEqual(res.returncode, 1)
+            self.assertEqual(s.deletes, 1)
+            state = json.loads((out / 'run.json').read_text(encoding='utf-8'))
+            row = next(r for r in state['results'] if r['id'] == 'N01')
+            self.assertEqual(row['status'], 'fail')
+            self.assertIn('未被拒收', row['detail'])
+
+    def test_stress_concurrency_and_report_grouping(self):
+        with mocked(fast_complete=True) as s, tempfile.TemporaryDirectory() as d:
+            cfg = self.make_config(d, s)
+            out = Path(d) / 'run'
+            res = self.invoke(['verify', '--config', cfg, '--cases', 'N01', '--stress', '3', '--no-download', '--out', str(out), '--html-only'])
+            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+            state = json.loads((out / 'run.json').read_text(encoding='utf-8'))
+            by_id = {r['id']: r for r in state['results']}
+            self.assertEqual(by_id['G01-STRESS']['status'], 'pass')
+            self.assertEqual(by_id['G01-STRESS']['evidence']['succeeded'], 3)
+            # Rebuild report via `report` subcommand (tests UTF-8 read & group mapping)
+            rebuild = Path(d) / 'rebuild'
+            rep = self.invoke(['report', '--run-json', str(out / 'run.json'), '--out', str(rebuild), '--html-only'], env_key=None)
+            self.assertEqual(rep.returncode, 0, rep.stderr)
+            html_out = (rebuild / 'acceptance-report.html').read_text(encoding='utf-8')
+            self.assertIn('3 路并发压测', html_out)
+            self.assertIn('自动参数和固定参数的账单实际对账', html_out)
+            self.assertIn('人工审片、试听、参考绑定与重复性', html_out)
+
+    def test_stress_only_and_same_host_balance_url_with_query(self):
+        with mocked(balance=1, fast_complete=True) as s, tempfile.TemporaryDirectory() as d:
+            bal_url = f'http://127.0.0.1:{s.server_port}/account/balance?scope=video'
+            cfg = self.make_config(d, s, balance={'path': bal_url, 'value_pointer': '/data/available'})
+            out = Path(d) / 'run'
+            res = self.invoke(['verify', '--config', cfg, '--stress', '2', '--stress-only', '--no-download', '--out', str(out), '--html-only'])
+            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+            self.assertEqual(s.posts, 2)
+            state = json.loads((out / 'run.json').read_text(encoding='utf-8'))
+            by_id = {r['id']: r for r in state['results']}
+            self.assertEqual(by_id['A00-BAL']['status'], 'pass')
+            self.assertEqual(by_id['G01-STRESS']['status'], 'pass')
+            self.assertEqual(by_id['G01-STRESS']['evidence']['succeeded'], 2)
 
 
-class QuickConnect(unittest.TestCase):
-    def options(self,d,server=None,**overrides):
-        if server is None:
-            cfg=None; base='https://provider.example/api/v3'
-        else:
-            base=f'http://127.0.0.1:{server.server_port}/api/v3'
-            path=Path(d)/'provider.json'
-            path.write_text(json.dumps(dict(base_url=base,allow_local_http=True,unit='积分',units_per_cny=100,poll_interval_seconds=.05,poll_timeout_seconds=2)),encoding='utf-8')
-            cfg=str(path)
-        params=dict(base_url=base,config=cfg,model=None,out=str(Path(d)/'run'),html_only=True,preflight_only=False)
-        return argparse.Namespace(**{**params,**overrides})
-
-    def test_new_user_needs_no_config_for_readonly_check(self):
-        with tempfile.TemporaryDirectory() as d, mock.patch.object(check,'secret',return_value=KEY), \
-             mock.patch.object(check.sys.stdin,'isatty',return_value=False), mock.patch('builtins.input') as confirm, \
-             mock.patch.object(check.Client,'request',return_value=(200,{'items':[]})) as req, \
-             contextlib.redirect_stdout(io.StringIO()) as output:
-            self.assertEqual(check.connect(self.options(d,preflight_only=True)),0)
-            req.assert_called_once_with('GET','/contents/generations/tasks',query={'page_size':1})
-            confirm.assert_not_called()
-            self.assertIn('4.37 CNY',output.getvalue());self.assertIn('余额未知',output.getvalue())
-            self.assertFalse((Path(d)/'run').exists())
-
-    def test_confirmation_uses_same_secret_and_runs_only_one_smoke(self):
-        with mocked() as server,tempfile.TemporaryDirectory() as d, mock.patch.object(check.getpass,'getpass',return_value=KEY) as credentials, \
-             mock.patch.object(check.sys.stdin,'isatty',return_value=True), mock.patch('builtins.input',return_value='确认') as confirm, contextlib.redirect_stdout(io.StringIO()):
-            self.assertEqual(check.connect(self.options(d,server,model='supplier/test-model')),0)
-            confirm.assert_called_once();credentials.assert_called_once()
-            self.assertEqual(server.payloads[0]['model'],'supplier/test-model')
-            self.assertEqual(server.probes,1);self.assertEqual(server.posts,1)
-            self.assertTrue((Path(d)/'run'/'acceptance-report.html').is_file())
-
-    def test_no_terminal_does_not_send_requests_or_read_key(self):
-        with tempfile.TemporaryDirectory() as d, \
-             mock.patch.object(check,'terminal_input',return_value=contextlib.nullcontext(None)), \
-             mock.patch.object(check.getpass,'getpass') as getkey, mock.patch.object(check.Client,'request') as req:
-            with self.assertRaisesRegex(check.KeyRequired,'当前没有交互终端'):
-                check.connect(self.options(d))
-            getkey.assert_not_called();req.assert_not_called()
-
-    def test_key_input_never_falls_back_to_echo(self):
-        def unavailable(prompt):
-            import warnings
-            warnings.warn('hidden input unavailable',check.getpass.GetPassWarning)
-            raise AssertionError('must stop before echoed input')
-        with mock.patch.object(check.sys.stdin,'isatty',return_value=True), \
-             mock.patch.object(check.getpass,'getpass',side_effect=unavailable):
-            with self.assertRaisesRegex(check.KeyRequired,'未能安全读取'):
-                check.secret()
-
-    def test_user_declines_never_pays(self):
-        with mocked() as server,tempfile.TemporaryDirectory() as d, mock.patch.object(check,'secret',return_value=KEY), \
-             mock.patch.object(check.sys.stdin,'isatty',return_value=True), mock.patch('builtins.input',return_value='取消'), \
-             contextlib.redirect_stdout(io.StringIO()):
-            self.assertEqual(check.connect(self.options(d,server)),0)
-            self.assertEqual(server.probes,1);self.assertEqual(server.posts,0)
-
-    def test_known_low_balance_does_not_offer_paid_confirmation(self):
-        with mocked(balance=1) as server,tempfile.TemporaryDirectory() as d, mock.patch.object(check,'secret',return_value=KEY), \
-             mock.patch.object(check.sys.stdin,'isatty',return_value=True), mock.patch('builtins.input') as confirm, \
-             contextlib.redirect_stdout(io.StringIO()) as output:
-            options=self.options(d,server)
-            cfg=Path(options.config); data=json.loads(cfg.read_text(encoding='utf-8'))
-            data['balance']={'path':'/balance','value_pointer':'/data/available','unit_pointer':'/data/unit'}
-            cfg.write_text(json.dumps(data),encoding='utf-8')
-            self.assertEqual(check.connect(options),2)
-            self.assertIn('余额不足',output.getvalue());confirm.assert_not_called();self.assertEqual(server.posts,0)
-
-    def test_http_401_does_not_offer_paid_confirmation(self):
-        with mocked(mode='unauthorized-list') as server,tempfile.TemporaryDirectory() as d, mock.patch.object(check,'secret',return_value=KEY), \
-             mock.patch('builtins.input') as confirm, contextlib.redirect_stdout(io.StringIO()):
-            with self.assertRaisesRegex(check.Problem,'HTTP 401'):
-                check.connect(self.options(d,server))
-            confirm.assert_not_called();self.assertEqual(server.posts,0)
-
-    def test_wrong_config_target_is_rejected_without_key_or_requests(self):
-        with mocked() as server,tempfile.TemporaryDirectory() as d, mock.patch.object(check,'secret') as credentials:
-            with self.assertRaisesRegex(check.Problem,'Base URL 与本次地址不同'):
-                check.connect(self.options(d,server,base_url='https://different.example'))
-            credentials.assert_not_called();self.assertEqual(server.probes,0);self.assertEqual(server.posts,0)
-
-
-if __name__=='__main__': unittest.main()
+if __name__ == '__main__':
+    unittest.main()

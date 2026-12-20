@@ -1,14 +1,70 @@
 ---
 name: seedance-third-check
-description: 对明确授权的 Seedance 2.5 第三方 API 查余额、比较预算档位、执行用户批准的异步生成用例，输出实时脱敏日志和中文 Seedance 2.5 PDF 验收报告。用于需要核验余额、生成能力、付费边界和接口行为的场景。
+description: 传入 Base URL、API Key（及可选 Model ID / Provider），自动区分 Seedance 官方火山方舟 Ark 接口与第三方中转/聚合接口，采用对应验证策略执行只读探活、参数负向校验、异步生成与 ffprobe 成片规格反降配核验，并输出实时脱敏日志与中文 HTML/PDF 验收报告。余额与估算仅作提醒，不阻断测试或并发压测。
 ---
 
-# Seedance 2.5 第三方验收
+# Seedance 官方与第三方接口验证 Skill (`seedance-third-check`)
 
-本 Skill 目录包含 `scripts/check.py`、`scripts/report.py` 和 `examples/config.json`。所有命令使用本 Skill 下脚本的绝对路径。先看 `README.md` 的配置和限制。
+本 Skill 目录包含 `scripts/check.py`、`scripts/report.py` 和 `examples/config.json`。所有命令使用本 Skill 下 `scripts/check.py` 的绝对路径执行。
 
-1. **只先要 Base URL。** 安装阶段不问 Key。实际接入时给用户一条包含真实脚本绝对路径和 Base URL 的可复制命令：`python3 <脚本绝对路径> connect --base-url '<URL>'`。只有用户明确提供不同模型时才加入 `--model '<Model ID>'`；否则直接用标准版默认值。
-2. **Key 只用于这一次。** 让用户在自己的终端运行该命令，由脚本隐藏输入；没有交互终端就说明这一点，提供同一条可运行的命令。不要让用户设置环境变量、贴 Key 到聊天、回复「已注入」或配置长期登录；不同供应商下次重新输入。不写入文件或报告。
-3. **同一条命令先检查再确认。** 默认无余额映射时报告「余额未知」，给一条冒烟估算；只想预查可加 `--preflight-only`。只有用户亲自在终端确认才付费。非交互不提交任务，已知余额不足时停止。不把公开 HTTP 200 或其他人成功当成本次请求的认证或生成结果。精确余额和额外接口适配仅在用户需要时查看 README 的高级配置。
-4. **显示进度。** 在后台运行即可；把 `events.jsonl` 路径交给用户，转述阶段、用例和通过/失败/待补证进展。进程输出逐用例状态/耗时，目录里的 `run.json` 会随用例更新。请求或状态不明确时不强行重试，不自动重开付费任务，不越权取消任务。API 成功终态且含链接，只能说明接口行为，不能证明出片可播放或官模来源。
-5. **验收报告。** 报告默认输出 `acceptance-report.pdf` 和 `acceptance-report.html`。报告按照封面/目录、范围、结论、能力、画质、耗时、提示词、限制、附录接口与全量结果、费用的结构。未跑、人工审片/试听、官方对照、真人授权和账单复算保留待补证，不伪造实测结论。缺少 Chrome/Chromium 时交付 HTML 并说明 PDF 未生成。只在用户明确要求时再往 Yours 或其他服务发布，不自动上传带诊断内容的文件。
+## 核心原则
+
+1. **拿到 Base URL + API Key（+ 可选 Model ID）即可直接验证。**
+   - 通过环境变量 `SEEDANCE_API_KEY` 传入当前命令（**不要把 Key 写入配置文件、命令参数、报告或 Git 仓库**）。
+   - 如果用户同时给了 `model` 或多上游通道 `provider`（如 `mijing`、`chinamobile`、`MegaVolcengine`），直接通过 `--model` / `--provider` 传入。
+   - 若第三方接口未传 `--model`，脚本会先尝试 `GET /models` 自动发现可用的 Seedance 模型。
+2. **自动区分官方接口 vs 第三方接口的不同验证方法（`--mode auto|official|third-party`）。**
+   - **官方直连 (`official`，自动识别 `ark.*.volces.com` / `bytepluses.com`)**：严格按火山 Ark `/api/v3` 契约校验——强制官方状态枚举（`queued`/`running`/`succeeded`/`failed`/`expired`/`cancelled`）、标准响应路径（`/id`、`/status`、`/content/video_url`）、任务列表与详情一致性（`A01-LIST`）、`usage.completion_tokens` 像素公式核对、越界参数同步拒收校验（`N01`）与 `ffprobe` 成片规格核验。
+   - **第三方接口 (`third-party`)**：自动识别 OpenAI `/v1`（`/videos/generations`）或 Ark `/v3`（`/contents/generations/tasks`）风格；列表接口 404/405/501 不误杀；兼容非标准状态枚举与字段回退路径并**在报告中汇总所有 `protocol_deviations` 协议差异**；脱敏提取 HTTP 4xx/5xx 与异步 `failed` 错误码后继续执行剩余用例；下载成片执行 `ffprobe` **防降配核验**（分辨率、时长、有声/无声、容器）与 `model` 回显审计；支持 `--concurrency` / `--stress` 并发压测。
+3. **余额与金额仅作提醒，不作为阻断条件。**
+   - 若配置了余额接口且余额低于参考估算，或余额未知，只输出提醒并记入报告备注，**不会阻断执行或并发压测**。
+   - 仅当接口明确返回鉴权/账户硬拒绝（HTTP `401`/`402`/`403`）时才停止后续任务。
+
+## 标准调用命令
+
+### 1) 快速功能验证（默认 `冒烟`：负向越界校验 + 480p 无声 + 480p 有声 + 列表一致性）
+
+```bash
+SEEDANCE_API_KEY="<API_KEY>" python3 <脚本绝对路径> verify \
+  --base-url "<BASE_URL>" \
+  --model "<MODEL_ID>"
+```
+
+- 如需多上游通道字段，加 `--provider "<PROVIDER>"`。
+- 如需自定义非鉴权请求头，加 `--header "x-pengyoo-provider: mijing"`。
+- 如需仅只读探活不创建生成任务，加 `--preflight-only`。
+
+### 2) 核心能力 + 防降配核验（加测 720p 防降配、2.5 智能时长 `duration=-1`、尾帧等）
+
+```bash
+SEEDANCE_API_KEY="<API_KEY>" python3 <脚本绝对路径> verify \
+  --base-url "<BASE_URL>" \
+  --model "<MODEL_ID>" \
+  --tier 核心 \
+  --concurrency 2
+```
+
+### 3) 定向用例复测或并发压测
+
+```bash
+# 指定用例（如负向校验 + 无声 + 有声 + 720p + 智能时长 + MOV）
+SEEDANCE_API_KEY="<API_KEY>" python3 <脚本绝对路径> verify \
+  --base-url "<BASE_URL>" \
+  --model "<MODEL_ID>" \
+  --cases "N01,B02-F,B02-AUD,B02-720,B02-A,P22-MOV"
+
+# 附加 4 路并发压测（统计成功率、429 限流次数与 P50/P90 耗时）
+SEEDANCE_API_KEY="<API_KEY>" python3 <脚本绝对路径> verify \
+  --base-url "<BASE_URL>" \
+  --model "<MODEL_ID>" \
+  --stress 4
+```
+
+## 交付与报告
+
+- 每次运行会在输出目录（默认 `runs/<timestamp>-<id>`）实时写入：
+  - `events.jsonl`（脱敏实时进度日志）
+  - `run.json`（脱敏结构化全量结果、协议差异与 `ffprobe` 实测规格）
+  - `acceptance-report.html` 与 `acceptance-report.pdf`（本机缺少 Chrome/Chromium 时交付 HTML）
+- 汇报时给出：验证模式（官方/第三方）、协议风格、通过/失败/受阻汇总、发现的协议差异或降配问题、以及报告与 `run.json` 的可点击路径。
+- 不保存 Key、签名成片 URL 和原始任务 ID 到报告或日志；未要求时不自动上传报告。
