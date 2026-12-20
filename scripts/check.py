@@ -55,6 +55,7 @@ CORE_TEXT = '固定机位。白色桌上的木质积木轻微转动，背景简�
 AUDIO_TEXT = '固定机位。木质八音盒在白色桌上缓缓旋转，发出清脆轻柔的八音盒音乐声。'
 
 OFFICIAL_HOST_RE = re.compile(r'^ark(?:\.[a-z0-9-]+)?\.(?:volces\.com|bytepluses\.com)$', re.I)
+OFFICIAL_MEDIA_HOST_RE = re.compile(r'(?:^|\.)(?:volces\.com|bytepluses\.com)$', re.I)
 
 STYLE_DEFAULTS = {
     'v3_ark': {
@@ -539,18 +540,26 @@ TASKS = [
     task('P13', '尾帧返回校验（return_last_frame）', 1, '3.36', [text()], return_last_frame=True),
     task('B03-I', '首帧图生', 1, '3.36', [text(), media_item('image_url', 'first_frame', 'first_image')], ratio='adaptive'),
     task('B08', '视频编辑（edit）', 1, '36', [text('将桌面背景换为淡蓝色，保留主体与原有动作。'), media_item('video_url', 'reference_video', 'mp4')], duration=-1, ratio='adaptive', omni_reference_task_type='edit'),
-    # Tier 2: 扩展（2.5 专属 MOV、Flash、首尾帧、多模态参考、延长、样片转正）
+    # Tier 2: 扩展（2.5 专属 MOV、水印开关、Flash、首尾帧/独立尾帧、720p 三模态、真人、延长、样片转正、素材 ID 探测）
     task('P22-MOV', 'MOV 容器高保真输出', 2, '3.36', [text()], output_format='mov'),
+    task('W01-F', '水印开关显式关闭（watermark=false）', 2, '3.36', [text()], watermark=False),
+    task('W01-T', '水印开关显式开启（watermark=true）', 2, '3.36', [text()], watermark=True),
     task('B01-F', 'Flash 模型文生', 2, '2.20', [text()], flash=True),
     task('B03-2', '首尾帧过渡', 2, '3.36', [text(), media_item('image_url', 'first_frame', 'first_image'), media_item('image_url', 'last_frame', 'last_image')], ratio='adaptive'),
+    task('B03-L', '独立尾帧图生（仅传 last_frame）', 2, '3.36', [text('固定机位，镜头缓慢拉远，最终定格在桌面静物构图。'), media_item('image_url', 'last_frame', 'last_image')], ratio='adaptive'),
     task('B04', '无文字 WebP 首帧', 2, '3.36', [media_item('image_url', 'first_frame', 'webp')], ratio='adaptive'),
+    task('B05-720', '720p 图音视频三模态联合参考', 2, '18', [text('参考图片主体、参考视频的镜头节奏和参考音频的声效生成自然过渡画面。'), media_item('image_url', 'reference_image', 'first_image'), media_item('video_url', 'reference_video', 'mp4'), media_item('audio_url', 'reference_audio', 'mp3')], resolution='720p', generate_audio=True, omni_reference_task_type='reference'),
     task('B06', 'MP4 与 MOV 多视频参考', 2, '24', [text('参考第一段的运镜和第二段的主体运动。'), media_item('video_url', 'reference_video', 'mp4'), media_item('video_url', 'reference_video', 'mov')], omni_reference_task_type='reference'),
     task('B07', 'MP3 与 WAV 纯音频参考', 2, '3.36', [text('参考两段音频节奏生成视频。'), media_item('audio_url', 'reference_audio', 'mp3'), media_item('audio_url', 'reference_audio', 'wav')], omni_reference_task_type='reference'),
     task('B09-A', '视频向前延长', 2, '20', [text('在参考视频开头之前增加镜头。'), media_item('video_url', 'reference_video', 'mp4')], ratio='adaptive', omni_reference_task_type='extend'),
     task('B09-B', '视频向后延长', 2, '20', [text('在参考视频结束后继续拍摄。'), media_item('video_url', 'reference_video', 'mp4')], ratio='adaptive', omni_reference_task_type='extend'),
     task('D04-D', '创建标准版样片（draft）', 2, '1.68', [text()], draft=True, generate_audio=False),
     task('D04-F', '样片转 1080p 正式片', 2, '18.71', [{'type': 'draft_task', 'draft_task': {'id': {'dependency': 'D04-D'}}}], resolution='1080p'),
+    task('F01', '写实人物纯文生（有声）', 2, '3.36', [text('固定中景镜头，自然窗光下，一位年轻女性在明亮咖啡馆桌前微笑抬头看向镜头，轻轻点头并用温和的中文说：“你好，今天天气真不错。”画面写实自然。')], group='真人支持', generate_audio=True),
+    task('F02', '真人照片直传首帧图生', 2, '3.36', [text('固定机位，画面中人物自然微笑并轻微转头，光线柔和自然。'), media_item('image_url', 'first_frame', 'portrait_image')], group='真人支持', ratio='adaptive'),
+    task('F03', '真人照片直传主体参考', 2, '3.36', [text('参考图中人物形象，在阳光明媚的公园林荫道上漫步并微笑挥手，中景平稳跟拍。'), media_item('image_url', 'reference_image', 'portrait_image')], group='真人支持', omni_reference_task_type='reference'),
     task('R03-U', '图视频混合参考：公网 URL', 2, '36', [text(), media_item('image_url', 'reference_image', 'first_image'), media_item('video_url', 'reference_video', 'mp4')], duration=15, ratio='21:9', omni_reference_task_type='reference'),
+    task('R03-S-PROBE', '素材 ID 引用路由探测（asset:// 占位）', 2, '0', [text('测试素材 ID 引用路由探测。'), {'type': 'image_url', 'image_url': {'url': 'asset://asset-probe-nonexistent-001'}, 'role': 'reference_image'}], group='素材边界', omni_reference_task_type='reference', asset_probe=True),
     task('R03-S', '图视频混合参考：授权资产 ID', 2, '36', [text(), media_item('image_url', 'reference_image', 'image_asset'), media_item('video_url', 'reference_video', 'video_asset')], duration=15, ratio='21:9', omni_reference_task_type='reference'),
 ]
 
@@ -856,6 +865,7 @@ def execute(client: Client, cfg: dict, case: dict, ids: dict, out: Path, index: 
 
     params = dict(case['params'])
     negative_expect_reject = bool(params.pop('negative_expect_reject', False))
+    asset_probe = bool(params.pop('asset_probe', False))
     try:
         contents = substitutions(case['contents'], cfg, ids)
     except Problem as err:
@@ -871,12 +881,39 @@ def execute(client: Client, cfg: dict, case: dict, ids: dict, out: Path, index: 
     except Problem as err:
         return finish('inconclusive', f'{err}；请求结果未知', stop_run=False)
 
+    # Special handling for zero-cost asset:// reference routing probe
+    if asset_probe:
+        err_info = extract_error_summary(obj, client.key)
+        brief = format_error_brief(err_info)
+        msg_l = (err_info.get('error_message') or '').lower()
+        if status in (401, 403):
+            return finish('fail', f'鉴权失败 HTTP {status}（{brief}）', http_status=status, evidence=err_info, stop_run=True)
+        if 400 <= status < 500:
+            if 'unavailable' in msg_l or 'not supported' in msg_l or 'unsupported' in msg_l:
+                ev = {
+                    'verified': False, 'asset_reference_supported': False, **err_info,
+                    'protocol_deviations': [f'该模型不支持 asset:// 素材 ID 引用（{brief}）'],
+                }
+                return finish('fail', f'模型不支持素材 ID 引用 HTTP {status}（{brief}）', http_status=status, evidence=ev)
+            if 'not found' in msg_l or 'does not exist' in msg_l or 'invalid asset' in msg_l:
+                ev = {'verified': True, 'asset_reference_supported': True, **err_info}
+                return finish('pass', f'asset:// 资产查询链路已打通（占位 ID 返回不存在 HTTP {status}：{brief}）', http_status=status, evidence=ev)
+            return finish('inconclusive', f'素材 ID 探测返回 HTTP {status}（{brief}），需结合真实资产 ID 复核', http_status=status, evidence=err_info or None)
+        if 200 <= status < 300:
+            raw_tid, _, _ = first_pointer(obj, cfg.get('id_pointer', '/id'), FALLBACK_POINTERS['id'], strict=False)
+            cancel_note = try_cancel_task(client, cfg, str(raw_tid)) if raw_tid is not None else ''
+            ev = {'verified': False, 'protocol_deviations': ['占位 asset:// ID 未被校验直接创建了任务']}
+            return finish('fail', f'异常：无效占位 asset:// 未被拒收（HTTP {status}）；{cancel_note}', http_status=status, evidence=ev)
+        return finish('inconclusive', f'素材 ID 探测返回非预期 HTTP {status}', http_status=status, evidence=err_info or None)
+
     # Special handling for negative parameter boundary check (e.g. N01 duration=999)
     if negative_expect_reject:
         if 400 <= status < 500 and status not in (401, 403):
             err_info = extract_error_summary(obj, client.key)
             brief = format_error_brief(err_info)
             ev = {'verified': True, 'rejected_as_expected': True, **err_info}
+            if status == 402:
+                ev['protocol_deviations'] = ['越界参数（duration=999）先触发网关预扣费不足 HTTP 402，而非参数范围校验 HTTP 400']
             return finish('pass', f'非法参数被同步拒收 HTTP {status}' + (f'（{brief}）' if brief else ''), http_status=status, evidence=ev)
         if status in (401, 403):
             err_info = extract_error_summary(obj, client.key)
@@ -968,8 +1005,11 @@ def execute(client: Client, cfg: dict, case: dict, ids: dict, out: Path, index: 
             facts = numeric_fields(q_obj, {
                 'duration_echo': '/duration',
                 'generate_audio_echo': '/generate_audio',
+                'watermark_echo': '/watermark',
                 'seed': '/seed',
             })
+            if 'watermark' in payload and 'watermark_echo' not in facts:
+                deviations.append(f'请求显式传入 watermark={payload["watermark"]}，但响应未回显 watermark 字段（需抽帧/人工核验成片水印是否生效）')
             usage_val, usage_ptr, _ = first_pointer(q_obj, '/usage/completion_tokens', FALLBACK_POINTERS['usage_tokens'], strict=strict)
             if isinstance(usage_val, (int, float)) and not isinstance(usage_val, bool) and math.isfinite(usage_val):
                 facts['usage_tokens'] = usage_val
@@ -1008,6 +1048,14 @@ def execute(client: Client, cfg: dict, case: dict, ids: dict, out: Path, index: 
                 if deviations:
                     facts['protocol_deviations'] = deviations
                 return finish('fail', '任务成功终态但缺少产物链接字段', http_status=q_status, evidence=facts)
+
+            media_host = urllib.parse.urlsplit(url_val.strip()).hostname or ''
+            if media_host:
+                facts['video_url_host'] = media_host
+                is_official_media_host = bool(OFFICIAL_MEDIA_HOST_RE.search(media_host))
+                facts['video_url_is_official_domain'] = is_official_media_host
+                if not is_official_media_host and media_host not in ('localhost', '127.0.0.1', '::1'):
+                    deviations.append(f'产物视频资源域名非官方域名（实测：{media_host}），疑似第三方转存、代理或非官方上游')
 
             if payload.get('return_last_frame') is True:
                 lf_val, _, _ = first_pointer(q_obj, '/content/last_frame_url', FALLBACK_POINTERS['last_frame_url'], strict=strict)

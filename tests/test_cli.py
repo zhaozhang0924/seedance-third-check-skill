@@ -131,7 +131,25 @@ class FakeProvider(BaseHTTPRequestHandler):
                 tid = f'mock-invalid-{post_num}'
                 self.server.created_ids.append(tid)
                 return self.reply(200, {'id': tid})
+            if self.server.mode == 'precharge-402':
+                return self.reply(402, {'error': {'code': 'insufficient_user_quota', 'message': '预扣费额度失败'}})
             return self.reply(400, {'error': {'code': 'InvalidParameter', 'message': f'duration out of range for {KEY}'}})
+
+        # Asset probe check
+        content_items = body.get('content') or []
+        if any(isinstance(c, dict) and str((c.get('image_url') or {}).get('url', '')).startswith('asset://asset-probe-') for c in content_items):
+            if self.server.mode == 'asset-unavailable':
+                return self.reply(400, {'error': {'code': 'InvalidParameter', 'message': 'Asset references are unavailable for this model'}})
+            return self.reply(400, {'error': {'code': 'InvalidParameter', 'message': 'The specified asset asset-probe-nonexistent-001 is not found.'}})
+
+        # Standalone last_frame without first_frame
+        roles = [c.get('role') for c in content_items if isinstance(c, dict) and c.get('role')]
+        if 'last_frame' in roles and 'first_frame' not in roles and self.server.mode == 'reject-standalone-last-frame':
+            return self.reply(400, {'error': {'code': 'InvalidParameter', 'message': 'last frame image content cannot be mixed'}})
+
+        # 720p tri-modal combined audio+video rejection simulation
+        if 'reference_audio' in roles and 'reference_video' in roles and self.server.mode == 'reject-audio-video-combo':
+            return self.reply(400, {'error': {'code': 'InvalidParameter', 'message': 'Reference audio and reference video cannot be combined'}})
 
         if self.server.mode == 'partial-400' and body.get('generate_audio') is True:
             return self.reply(400, {'error': {'code': 'AudioNotSupported', 'message': f'audio unsupported for key {KEY}'}})
@@ -406,6 +424,118 @@ class SeedanceCheckTests(unittest.TestCase):
             self.assertEqual(by_id['A00-BAL']['status'], 'pass')
             self.assertEqual(by_id['G01-STRESS']['status'], 'pass')
             self.assertEqual(by_id['G01-STRESS']['evidence']['succeeded'], 2)
+
+    def test_watermark_cases_and_missing_echo_deviation(self):
+        with mocked(fast_complete=True) as s, tempfile.TemporaryDirectory() as d, \
+             mock.patch.object(check, 'probe_media_ffprobe', side_effect=fake_ffprobe(832, 480, 4.0, False)):
+            cfg = self.make_config(d, s)
+            out = Path(d) / 'run'
+            res = self.invoke(['verify', '--config', cfg, '--cases', 'W01-F,W01-T', '--out', str(out), '--html-only'])
+            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+            self.assertEqual([p.get('watermark') for p in s.payloads], [False, True])
+            state = json.loads((out / 'run.json').read_text(encoding='utf-8'))
+            by_id = {r['id']: r for r in state['results']}
+            self.assertEqual(by_id['W01-F']['status'], 'pass')
+            self.assertEqual(by_id['W01-T']['status'], 'pass')
+            self.assertTrue(any('watermark' in dev for dev in by_id['W01-F']['evidence'].get('protocol_deviations', [])))
+
+    def test_asset_probe_and_standalone_last_frame_and_720p_trimodal(self):
+        # 1) Asset lookup works (returns not found -> pass)
+        with mocked(fast_complete=True) as s, tempfile.TemporaryDirectory() as d:
+            cfg = self.make_config(d, s)
+            out = Path(d) / 'run1'
+            res = self.invoke(['verify', '--config', cfg, '--cases', 'R03-S-PROBE', '--out', str(out), '--html-only'])
+            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+            state = json.loads((out / 'run.json').read_text(encoding='utf-8'))
+            row = next(r for r in state['results'] if r['id'] == 'R03-S-PROBE')
+            self.assertEqual(row['status'], 'pass')
+            self.assertTrue(row['evidence']['asset_reference_supported'])
+
+        # 2) Asset references unavailable -> fail
+        with mocked(mode='asset-unavailable', fast_complete=True) as s, tempfile.TemporaryDirectory() as d:
+            cfg = self.make_config(d, s)
+            out = Path(d) / 'run2'
+            res = self.invoke(['verify', '--config', cfg, '--cases', 'R03-S-PROBE', '--out', str(out), '--html-only'])
+            self.assertEqual(res.returncode, 1)
+            state = json.loads((out / 'run.json').read_text(encoding='utf-8'))
+            row = next(r for r in state['results'] if r['id'] == 'R03-S-PROBE')
+            self.assertEqual(row['status'], 'fail')
+            self.assertFalse(row['evidence']['asset_reference_supported'])
+
+        # 3) Standalone last_frame rejected & 720p tri-modal audio+video conflict
+        fixtures = {
+            'first_image': 'https://example.com/a.jpg',
+            'last_image': 'https://example.com/b.jpg',
+            'mp4': 'https://example.com/c.mp4',
+            'mp3': 'https://example.com/d.mp3',
+        }
+        with mocked(mode='reject-standalone-last-frame', fast_complete=True) as s, tempfile.TemporaryDirectory() as d:
+            cfg = self.make_config(d, s, fixtures=fixtures)
+            out = Path(d) / 'run3'
+            res = self.invoke(['verify', '--config', cfg, '--cases', 'B03-L', '--out', str(out), '--html-only'])
+            self.assertEqual(res.returncode, 1)
+            state = json.loads((out / 'run.json').read_text(encoding='utf-8'))
+            self.assertEqual(next(r for r in state['results'] if r['id'] == 'B03-L')['status'], 'fail')
+
+        with mocked(mode='reject-audio-video-combo', fast_complete=True) as s, tempfile.TemporaryDirectory() as d:
+            cfg = self.make_config(d, s, fixtures=fixtures)
+            out = Path(d) / 'run4'
+            res = self.invoke(['verify', '--config', cfg, '--cases', 'B05-720', '--out', str(out), '--html-only'])
+            self.assertEqual(res.returncode, 1)
+            state = json.loads((out / 'run.json').read_text(encoding='utf-8'))
+            row = next(r for r in state['results'] if r['id'] == 'B05-720')
+            self.assertEqual(row['status'], 'fail')
+            self.assertIn('cannot be combined', row['detail'])
+
+    def test_n01_precharge_402_deviation_and_media_domain_report(self):
+        with mocked(mode='precharge-402', fast_complete=True) as s, tempfile.TemporaryDirectory() as d:
+            cfg = self.make_config(d, s)
+            out = Path(d) / 'run'
+            res = self.invoke(['verify', '--config', cfg, '--cases', 'N01', '--out', str(out), '--html-only'])
+            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+            state = json.loads((out / 'run.json').read_text(encoding='utf-8'))
+            row = next(r for r in state['results'] if r['id'] == 'N01')
+            self.assertTrue(any('预扣费不足 HTTP 402' in dev for dev in row['evidence'].get('protocol_deviations', [])))
+
+        # Verify report renders official domain caveat AND non-official domain warning + issues summary
+        with tempfile.TemporaryDirectory() as d:
+            out_off = Path(d) / 'off'
+            run_off = {
+                'title': 'test', 'mode': 'third-party', 'api_style': 'v3_ark', 'base_host': 'provider.example',
+                'model': 'doubao-seedance-2.5', 'stage': '完成',
+                'results': [{
+                    'id': 'B02-F', 'name': '480p', 'group': '生成能力', 'status': 'pass', 'detail': 'ok',
+                    'evidence': {
+                        'verified': True,
+                        'video_url_host': 'ark-acg-cn-beijing.tos-cn-beijing.volces.com',
+                        'video_url_is_official_domain': True,
+                    },
+                }],
+            }
+            check.render_report(run_off, out_off, html_only=True)
+            html_off = (out_off / 'acceptance-report.html').read_text(encoding='utf-8')
+            self.assertIn('是官方视频资源域名', html_off)
+            self.assertIn('不能 100% 确定', html_off)
+            self.assertIn('八、问题与风险汇总', html_off)
+
+            out_non = Path(d) / 'non'
+            run_non = {
+                'title': 'test', 'mode': 'third-party', 'api_style': 'v3_ark', 'base_host': 'provider.example',
+                'model': 'doubao-seedance-2.5', 'stage': '完成',
+                'results': [{
+                    'id': 'B02-F', 'name': '480p', 'group': '生成能力', 'status': 'pass', 'detail': 'ok',
+                    'evidence': {
+                        'verified': True,
+                        'video_url_host': 'cdn.proxy-vendor.example',
+                        'video_url_is_official_domain': False,
+                        'protocol_deviations': ['产物视频资源域名非官方域名（实测：cdn.proxy-vendor.example）'],
+                    },
+                }],
+            }
+            check.render_report(run_non, out_non, html_only=True)
+            html_non = (out_non / 'acceptance-report.html').read_text(encoding='utf-8')
+            self.assertIn('检测到非官方视频资源域名', html_non)
+            self.assertIn('cdn.proxy-vendor.example', html_non)
 
 
 if __name__ == '__main__':

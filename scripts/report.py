@@ -31,7 +31,8 @@ _SECTIONS = (
     ("scope", "一、测试目的与范围"), ("summary", "二、结论摘要与协议差异"),
     ("capability", "三、生成能力与成片实测规格"), ("quality", "四、生成质量观察"),
     ("speed", "五、生成速度与稳定性"), ("prompt", "六、提示词行为"),
-    ("limits", "七、使用限制与建议"), ("api", "附录 A　接口可用性"),
+    ("limits", "七、使用限制与建议"), ("issues", "八、问题与风险汇总"),
+    ("api", "附录 A　接口可用性"),
     ("results", "附录 B　全量检查结果"), ("billing", "附录 C　余额与参考估算"),
 )
 _GROUPS = {
@@ -186,6 +187,8 @@ def _media_table(rows: list[tuple[int, dict]]) -> str:
         dur = f"{m.get('actual_duration')}s" if m.get("actual_duration") is not None else "—"
         fps = f"{m.get('fps')}" if m.get("fps") is not None else "—"
         codec = _text(m.get("video_codec"), "—")
+        if m.get("pix_fmt"):
+            codec += f" / {_text(m.get('pix_fmt'))}"
         audio = f"有声（{_text(m.get('audio_codec'), 'unknown')}）" if m.get("has_audio") else "无音轨"
         tok = _text(ev.get("usage_tokens"), "—")
         if ev.get("token_ratio") is not None:
@@ -194,8 +197,61 @@ def _media_table(rows: list[tuple[int, dict]]) -> str:
     if not items:
         return ""
     return "<h3>成片 ffprobe 实测规格</h3>" + _table(
-        ("用例", "分辨率", "实测时长", "FPS", "视频编码", "音轨", "用量 Tokens"), items
+        ("用例", "分辨率", "实测时长", "FPS", "编码 / 像素格式", "音轨", "用量 Tokens"), items
     )
+
+
+def _media_domain_block(rows: list[tuple[int, dict]]) -> str:
+    hosts: dict[str, bool] = {}
+    for _, row in rows:
+        ev = _evidence(row)
+        host = ev.get("video_url_host")
+        if isinstance(host, str) and host.strip():
+            hosts[host.strip()] = bool(ev.get("video_url_is_official_domain"))
+    if not hosts:
+        return "<p class='muted'>本次未采集到产物视频域名信息。</p>"
+    official_hosts = sorted(h for h, ok in hosts.items() if ok)
+    non_official_hosts = sorted(h for h, ok in hosts.items() if not ok)
+    if non_official_hosts:
+        host_list = "、".join(f"<code>{_text(h)}</code>" for h in non_official_hosts)
+        extra = (
+            f"；另检测到官方域名：{'、'.join(f'<code>{_text(h)}</code>' for h in official_hosts)}"
+            if official_hosts else ""
+        )
+        return (
+            f"<div class='notice'><strong>警告：检测到非官方视频资源域名（{host_list}）</strong>{extra}。"
+            "返回产物域名不属于火山方舟官方资源域（<code>*.volces.com</code> / <code>*.bytepluses.com</code>），"
+            "疑似第三方代理、转存或非官方上游，请重点核查真实性与合规性。</div>"
+        )
+    host_list = "、".join(f"<code>{_text(h)}</code>" for h in official_hosts)
+    return (
+        f"<p><strong>产物域名核验：是官方视频资源域名</strong>（实测域名：{host_list}）。"
+        "<strong>审慎说明：</strong>返回官方资源域名虽构成强关联特征，但仍<strong>不能 100% 确定该接口为官方直连或保证后续路由不变</strong>，"
+        "第三方中转仍可能存在动态切流、通道策略差异或中间层校验改写，建议上线后持续监控产物域名并定期与官方直连做双边对照。</p>"
+    )
+
+
+def _issues_summary(rows: list[tuple[int, dict]]) -> str:
+    failed = [(i, r) for i, r in rows if _status(r) == "fail"]
+    devs = []
+    for i, r in rows:
+        for d in _evidence(r).get("protocol_deviations") or []:
+            devs.append(f"<li>{_ref(i, r)}：{_text(d)}</li>")
+        for w in _evidence(r).get("spec_warnings") or []:
+            devs.append(f"<li>{_ref(i, r)}（规格提示）：{_text(w)}</li>")
+    blocked = [(i, r) for i, r in rows if _status(r) == "blocked"]
+    parts = []
+    if failed:
+        items = "".join(f"<li>{_ref(i, r)}：{_text(r.get('detail'))}</li>" for i, r in failed)
+        parts.append(f"<h3>失败项（{len(failed)} 项）</h3><ul>{items}</ul>")
+    if devs:
+        parts.append(f"<h3>协议差异、域名来源与规格风险（{len(devs)} 项）</h3><ul>{''.join(devs)}</ul>")
+    if blocked:
+        items = "".join(f"<li>{_ref(i, r)}：{_text(r.get('detail'))}</li>" for i, r in blocked)
+        parts.append(f"<h3>受阻 / 缺前置条件项（{len(blocked)} 项）</h3><ul>{items}</ul>")
+    if not parts:
+        return "<p>本次自动化检查未发现失败项或显著协议偏差；仍需结合人工审片与账单对账完成闭环。</p>"
+    return "".join(parts)
 
 
 def _deviations_block(rows: list[tuple[int, dict]]) -> str:
@@ -319,7 +375,9 @@ def _render_html(run: dict) -> str:
                  + "<p><strong>模型来源说明：</strong>模型名与接口回显不构成上游来源证明；第三方接入需结合成片实测规格、参数透传与双边对照综合判定。</p>",
         "summary": f"<p>共记录 {len(rows)} 项检查。下表是逐项判定统计，原记录标为 pass 且具备核验证据的计为通过；原始状态见附录 B。</p>"
                    + _table(tuple(_STATUS.values()), (tuple(str(count) for count in counts.values()),))
-                   + output_summary + "<h3>协议与回显差异汇总</h3>" + _deviations_block(rows),
+                   + output_summary
+                   + "<h3>产物资源域名与来源审慎核验</h3>" + _media_domain_block(rows)
+                   + "<h3>协议与回显差异汇总</h3>" + _deviations_block(rows),
         "capability": output_summary + _media_table(rows) + _checks(grouped["capability"]),
         "quality": "<p>接口回显和 ffprobe 解码不能替代人工审片或听感复核。下表引用人工记录与待审项。</p>"
                    + _quality(rows) + _checks(grouped["quality"], "本次无自动归入画面与音频类别的检查记录。"),
@@ -328,6 +386,7 @@ def _render_html(run: dict) -> str:
         "prompt": "<p>以记录中的具体观测为限，不从请求成功推断提示词被遵循。</p>" + _checks(grouped["prompt"]),
         "limits": _checks(grouped["limits"]) + note_list + "<h3>专项复核建议</h3>"
                   + "<ul>" + "".join(f"<li><strong>{name}</strong>：{advice}</li>" for name, advice in _SPECIALS) + "</ul>",
+        "issues": "<p>以下汇总本次运行暴露的全部失败项、协议/域名偏差及受阻缺口，供接入决策直接对照。</p>" + _issues_summary(rows),
         "api": "<p>HTTP 状态与协议偏差用于区分官方 Ark 契约与第三方中转适配行为。</p>" + api,
         "results": _records(rows),
         "billing": billing + "<p>余额与估算仅作参考提醒，不阻断测试执行；实际费用以供应商账单明细为准。</p>"
